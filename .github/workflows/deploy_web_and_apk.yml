@@ -1,0 +1,561 @@
+name: Test, Deploy Website & Build Release (.exe + .apk)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "projectvault-ci"
+  cancel-in-progress: false
+
+jobs:
+  test-and-verify:
+    name: Run Sync Unit Tests & Privacy Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Syntax Check & Automated Sync Tests (#29)
+        run: |
+          node --check web/section-presets.js
+          node --check web/vault-core.js
+          node --check web/app.js
+          node --check web/sw.js
+          npm test
+
+      - name: Verify Zero Binaries, Keystores or Personal Data Tracked (#3, #5, #6)
+        run: |
+          python3 - << 'EOF'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          def encode_base31(word: str) -> int:
+              low = word.lower()
+              if len(low) < 2 or len(low) > 8:
+                  return -1
+              acc = 0
+              for ch in low:
+                  code = ord(ch) - 96
+                  if code < 1 or code > 26:
+                      return -1
+                  acc = acc * 31 + code
+              return acc
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad_exts = (".exe", ".msi", ".pdb", ".apk", ".aab", ".keystore", ".jks", ".p12")
+          for f in tracked:
+              low = f.lower()
+              if low.startswith("src-tauri/target/") or low.startswith("ci/") or low.endswith(bad_exts):
+                  print(f"[FAIL] Forbidden build/key file tracked in Git: {f}")
+                  sys.exit(1)
+
+          path_or_mac = [
+              re.compile(r"[A-Za-z]:\\+Users\\+", re.I),
+              re.compile(r"[A-Za-z]:/+Users/+", re.I),
+              re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b"),
+          ]
+          blocked_codes = {197, 783250, 148266544864}
+          word_re = re.compile(r"\b[A-Za-z]{2,8}\b")
+          skip_files = {"web/firebase-config.js"}
+
+          for f in tracked:
+              if f in skip_files or f.endswith((".ico", ".png", ".jpg")):
+                  continue
+              p = Path(f)
+              if not p.is_file():
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for pat in path_or_mac:
+                  if pat.search(txt):
+                      print(f"[FAIL] Personal path/MAC pattern found in {f}")
+                      sys.exit(1)
+              for w in word_re.findall(txt):
+                  if encode_base31(w) in blocked_codes:
+                      print(f"[FAIL] Personal identifier token found in {f}")
+                      sys.exit(1)
+
+          print(f"[OK] Verified {len(tracked)} tracked files: 0 binaries/keystores, 0 personal leaks.")
+          EOF
+
+  deploy-web:
+    name: Deploy PWA Website to GitHub Pages
+    needs: test-and-verify
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stamp Unified Version & SW Cache-Busters (#23, #27)
+        run: |
+          python3 - << 'EOF'
+          import json, os, re
+          from pathlib import Path
+
+          pkg = json.loads(Path("package.json").read_text(encoding="utf-8"))
+          ver = pkg["version"]
+          run_num = os.environ.get("GITHUB_RUN_NUMBER", "1")
+          cache_tag = f"{ver}.{run_num}"
+
+          html_path = Path("web/index.html")
+          txt = html_path.read_text(encoding="utf-8")
+          txt = re.sub(
+              r'(\./(?:firebase-config|section-presets|vault-core|app)\.js)(?:\?v=[^"]*)?',
+              rf'\1?v={cache_tag}',
+              txt,
+          )
+          html_path.write_text(txt, encoding="utf-8")
+
+          sw_path = Path("web/sw.js")
+          sw = sw_path.read_text(encoding="utf-8")
+          sw = re.sub(
+              r'CACHE_NAME\s*=\s*"[^"]+"',
+              f'CACHE_NAME = "projectvault-shell-v{cache_tag}"',
+              sw,
+          )
+          sw_path.write_text(sw, encoding="utf-8")
+          print(f"[OK] Stamped Web PWA v{ver} (cache {cache_tag})")
+          EOF
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload web folder
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "./web"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-apk:
+    name: Build Signed ProjectVault.apk (GitHub Secrets)
+    needs: test-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Restore & Extract Private Signing Key From GitHub Secrets (#3)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          python3 - << 'EOF'
+          import base64, os, subprocess, sys
+          from pathlib import Path
+
+          b64_raw = os.environ.get("ANDROID_KEYSTORE_BASE64", "")
+          alias_raw = os.environ.get("ANDROID_KEY_ALIAS", "")
+          ks_pass_raw = os.environ.get("ANDROID_KEYSTORE_PASS", "")
+          key_pass_raw = os.environ.get("ANDROID_KEY_PASS", "")
+
+          missing = [
+              name for name, val in [
+                  ("ANDROID_KEYSTORE_BASE64", b64_raw),
+                  ("ANDROID_KEY_ALIAS", alias_raw),
+                  ("ANDROID_KEYSTORE_PASS", ks_pass_raw),
+                  ("ANDROID_KEY_PASS", key_pass_raw),
+              ]
+              if not val.strip()
+          ]
+          if missing:
+              print("[ERROR] Missing required GitHub Actions Secrets:", ", ".join(missing))
+              sys.exit(1)
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          ks_file = tmp / "raw-keystore.bin"
+          ks_bytes = base64.b64decode("".join(b64_raw.split()))
+          ks_file.write_bytes(ks_bytes)
+
+          pw_candidates = []
+          for cand in [ks_pass_raw.strip(), key_pass_raw.strip(), ks_pass_raw, key_pass_raw]:
+              if cand and cand not in pw_candidates:
+                  pw_candidates.append(cand)
+
+          raw_cert = tmp / "raw-cert.pem"
+          clean_cert = tmp / "signer.x509.pem"
+          raw_key = tmp / "raw-key.pem"
+          clean_pk8 = tmp / "signer.pk8"
+
+          def try_extract_pkcs12(p12_path: Path, pw: str) -> bool:
+              env = dict(os.environ, TMP_KS_PW=pw)
+              for extra in ([], ["-legacy"]):
+                  r_c = subprocess.run(
+                      ["openssl", "pkcs12", *extra, "-in", str(p12_path), "-clcerts", "-nokeys", "-passin", "env:TMP_KS_PW", "-out", str(raw_cert)],
+                      env=env, capture_output=True, text=True
+                  )
+                  r_k = subprocess.run(
+                      ["openssl", "pkcs12", *extra, "-in", str(p12_path), "-nocerts", "-nodes", "-passin", "env:TMP_KS_PW", "-out", str(raw_key)],
+                      env=env, capture_output=True, text=True
+                  )
+                  if r_c.returncode == 0 and r_k.returncode == 0 and raw_cert.exists() and "BEGIN CERTIFICATE" in raw_cert.read_text(errors="ignore"):
+                      return True
+              return False
+
+          unlocked = False
+          for pw in pw_candidates:
+              if try_extract_pkcs12(ks_file, pw):
+                  unlocked = True
+                  break
+
+          if not unlocked:
+              conv_p12 = tmp / "converted.p12"
+              for pw in pw_candidates:
+                  conv_p12.unlink(missing_ok=True)
+                  r_kt = subprocess.run(
+                      [
+                          "keytool", "-importkeystore", "-noprompt",
+                          "-srckeystore", str(ks_file), "-srcstorepass", pw,
+                          "-destkeystore", str(conv_p12), "-deststoretype", "PKCS12", "-deststorepass", pw,
+                      ],
+                      capture_output=True, text=True
+                  )
+                  if r_kt.returncode == 0 and conv_p12.exists() and try_extract_pkcs12(conv_p12, pw):
+                      conv_p12.unlink(missing_ok=True)
+                      unlocked = True
+                      break
+                  conv_p12.unlink(missing_ok=True)
+
+          ks_file.unlink(missing_ok=True)
+
+          if not unlocked:
+              print("[ERROR] Could not unlock ANDROID_KEYSTORE_BASE64 with ANDROID_KEYSTORE_PASS / ANDROID_KEY_PASS.")
+              print("Verify that ANDROID_KEYSTORE_PASS on GitHub matches the password in SECRETS_TO_PASTE.txt.")
+              sys.exit(1)
+
+          subprocess.run(
+              ["openssl", "x509", "-in", str(raw_cert), "-out", str(clean_cert)],
+              check=True
+          )
+          subprocess.run(
+              ["openssl", "pkcs8", "-topk8", "-inform", "PEM", "-outform", "DER", "-in", str(raw_key), "-out", str(clean_pk8), "-nocrypt"],
+              check=True
+          )
+          raw_cert.unlink(missing_ok=True)
+          raw_key.unlink(missing_ok=True)
+
+          print(f"[OK] Ready to sign: X.509 cert ({clean_cert.stat().st_size} B) + PKCS#8 key ({clean_pk8.stat().st_size} B).")
+          EOF
+
+      - name: Stamp Unified Version Into Web Assets (#27)
+        run: |
+          python3 - << 'EOF'
+          import json, os, re
+          from pathlib import Path
+
+          ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          run_num = os.environ.get("GITHUB_RUN_NUMBER", "1")
+          cache_tag = f"{ver}.{run_num}"
+
+          html_path = Path("web/index.html")
+          txt = html_path.read_text(encoding="utf-8")
+          txt = re.sub(
+              r'(\./(?:firebase-config|section-presets|vault-core|app)\.js)(?:\?v=[^"]*)?',
+              rf'\1?v={cache_tag}',
+              txt,
+          )
+          html_path.write_text(txt, encoding="utf-8")
+          EOF
+
+      - name: Install Capacitor & Generate Android Project
+        run: |
+          rm -rf android
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: Configure Version, OAuth Deep Link & Android Share-to-ProjectVault (#27, r11)
+        run: |
+          python3 - << 'EOF'
+          import json, os, re
+          from pathlib import Path
+
+          ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          v_code = 13000 + run_num
+
+          for candidate in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
+              p = Path(candidate)
+              if p.exists():
+                  g = p.read_text(encoding="utf-8")
+                  g = re.sub(
+                      r'versionCode(\s*=\s*|\s+)\d+',
+                      lambda m: f"versionCode{m.group(1)}{v_code}",
+                      g,
+                  )
+                  g = re.sub(
+                      r'versionName(\s*=\s*|\s+)"[^"]+"',
+                      lambda m: f'versionName{m.group(1)}"{ver}"',
+                      g,
+                  )
+                  p.write_text(g, encoding="utf-8")
+                  print(f"[OK] Set {candidate} -> versionCode={v_code}, versionName={ver}")
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          m_txt = manifest.read_text(encoding="utf-8")
+          intent_blocks = """
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="projectvault" android:host="auth" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>"""
+          if 'android:scheme="projectvault"' not in m_txt:
+              m_txt = m_txt.replace("</activity>", intent_blocks, 1)
+              manifest.write_text(m_txt, encoding="utf-8")
+
+          main_files = list(Path("android/app/src/main/java").rglob("MainActivity.java"))
+          if not main_files:
+              raise RuntimeError("MainActivity.java not found after cap add android")
+          main_java = main_files[0]
+          orig_java = main_java.read_text(encoding="utf-8")
+          pkg_match = re.search(r"^\s*package\s+([a-zA-Z0-9_.]+)\s*;", orig_java, re.M)
+          pkg_name = pkg_match.group(1) if pkg_match else "io.hashcloud.projectvault"
+
+          java_src = f"""package {pkg_name};
+
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.webkit.WebView;
+          import com.getcapacitor.Bridge;
+          import com.getcapacitor.BridgeActivity;
+          import org.json.JSONObject;
+
+          public class MainActivity extends BridgeActivity {{
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  forwardShareIntent(getIntent());
+              }}
+
+              @Override
+              protected void onNewIntent(Intent intent) {{
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  forwardShareIntent(intent);
+              }}
+
+              private void forwardShareIntent(Intent intent) {{
+                  if (intent == null) return;
+                  if (!Intent.ACTION_SEND.equals(intent.getAction())) return;
+                  String mime = intent.getType();
+                  if (mime == null || !mime.startsWith("text/")) return;
+
+                  String sharedText = intent.getStringExtra(Intent.EXTRA_TEXT);
+                  String sharedTitle = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+                  if ((sharedText == null || sharedText.trim().isEmpty())
+                          && (sharedTitle == null || sharedTitle.trim().isEmpty())) {{
+                      return;
+                  }}
+                  intent.setAction(Intent.ACTION_MAIN);
+
+                  try {{
+                      JSONObject obj = new JSONObject();
+                      obj.put("title", sharedTitle != null ? sharedTitle : "");
+                      obj.put("text", sharedText != null ? sharedText : "");
+                      final String payloadJson = obj.toString();
+                      final String jsCode =
+                          "window.__PV_SHARED_PAYLOAD = " + payloadJson + ";" +
+                          "window.dispatchEvent(new CustomEvent('pv-android-share', {{ detail: " + payloadJson + " }}));";
+
+                      Bridge b = getBridge();
+                      if (b != null && b.getWebView() != null) {{
+                          final WebView wv = b.getWebView();
+                          wv.postDelayed(new Runnable() {{
+                              @Override
+                              public void run() {{
+                                  wv.evaluateJavascript(jsCode, null);
+                              }}
+                          }}, 450);
+                      }}
+                  }} catch (Exception ignored) {{
+                  }}
+              }}
+          }}
+          """
+          main_java.write_text(java_src, encoding="utf-8")
+          print(f"[OK] Configured AndroidManifest.xml & {main_java}")
+          EOF
+
+      - name: Compile & Sign Release APK With Private Secret Keystore
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          cd ..
+
+          VER=$(node -p "require('./package.json').version")
+          VERSIONED_APK="ProjectVault-v${VER}-b${GITHUB_RUN_NUMBER}.apk"
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+
+          UNSIGNED_APK=$(find android/app/build/outputs/apk/release -name "*-unsigned.apk" | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          fi
+          echo "[INFO] Aligning unsigned APK: $UNSIGNED_APK"
+          ALIGNED_APK="android/app/build/outputs/apk/release/app-aligned.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --key "$RUNNER_TEMP/signer.pk8" \
+            --cert "$RUNNER_TEMP/signer.x509.pem" \
+            --out ProjectVault.apk \
+            "$ALIGNED_APK"
+          rm -f "$RUNNER_TEMP/signer.pk8" "$RUNNER_TEMP/signer.x509.pem"
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose ProjectVault.apk
+
+          mkdir -p out_apk
+          cp ProjectVault.apk out_apk/ProjectVault.apk
+          cp ProjectVault.apk "out_apk/${VERSIONED_APK}"
+
+      - name: Upload Signed APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectVault-APK
+          path: out_apk/*.apk
+
+  build-exe:
+    name: Build Windows ProjectVault.exe (#28)
+    needs: test-and-verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust Cargo Target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Compile Release ProjectVault.exe
+        shell: pwsh
+        run: |
+          $Ver = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          Push-Location "src-tauri"
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+          Pop-Location
+
+          New-Item -ItemType Directory -Force -Path "out_exe" | Out-Null
+          Copy-Item "src-tauri\target\release\project-vault.exe" "out_exe\ProjectVault.exe" -Force
+          Copy-Item "src-tauri\target\release\project-vault.exe" "out_exe\ProjectVault-v$Ver-b${env:GITHUB_RUN_NUMBER}.exe" -Force
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectVault-EXE
+          path: out_exe/*.exe
+
+  publish-release:
+    name: Publish Unified GitHub Release (.exe + .apk)
+    needs:
+      - build-apk
+      - build-exe
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Signed APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ProjectVault-APK
+          path: dist_release
+
+      - name: Download Windows EXE Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ProjectVault-EXE
+          path: dist_release
+
+      - name: Publish Clean Latest GitHub Release With EXE & APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          python3 - << 'EOF'
+          import datetime, json, os, subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_num = os.environ.get("GITHUB_RUN_NUMBER", "1")
+          sha_short = os.environ.get("GITHUB_SHA", "")[:7]
+          ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases?per_page=100"],
+              text=True,
+          )
+          for rel in json.loads(raw):
+              if rel.get("tag_name") == "latest" or rel.get("draft") is True:
+                  rid = rel["id"]
+                  print(f"[INFO] Removing stale/draft release id={rid} (tag={rel.get('tag_name')}, draft={rel.get('draft')})")
+                  subprocess.run(
+                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/{rid}"],
+                      check=True,
+                  )
+
+          notes = "\n".join([
+              f"Unified release **v{ver}** (build `#{run_num}`, commit `{sha_short}`, built {now_utc}).",
+              "",
+              f"- **Windows Desktop:** Download `ProjectVault-v{ver}-b{run_num}.exe` (or `ProjectVault.exe`).",
+              f"- **Android Phone:** Download `ProjectVault-v{ver}-b{run_num}.apk` (signed via private GitHub Secrets keystore).",
+          ])
+          notes_path = Path(os.environ["RUNNER_TEMP"]) / "release_notes.md"
+          notes_path.write_text(notes, encoding="utf-8")
+          EOF
+
+          VER=$(node -p "require('./package.json').version")
+          TAG_TITLE="ProjectVault v${VER} (Build #${GITHUB_RUN_NUMBER} — Windows .exe & Android .apk)"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f latest HEAD
+          git push -f origin refs/tags/latest
+
+          gh release create latest dist_release/* \
+            --title "$TAG_TITLE" \
+            --notes-file "$RUNNER_TEMP/release_notes.md" \
+            --latest

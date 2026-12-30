@@ -1,0 +1,8 @@
+{
+  "appId": "io.hashcloud.projectvault",
+  "appName": "ProjectVault",
+  "webDir": "web",
+  "server": {
+    "androidScheme": "https"
+  }
+}

@@ -1,0 +1,479 @@
+// ProjectVault v1.3.0 -- Automated Sync, Data-Safety, Privacy & UI Logic Test Suite (#29)
+// Run locally via: node tests/test-sync.js (also enforced automatically in GitHub Actions CI).
+"use strict";
+
+var assert = require("assert");
+var fs = require("fs");
+var path = require("path");
+
+require("../web/section-presets.js");
+var Core = require("../web/vault-core.js");
+var Presets = globalThis.PV_SECTION_PRESETS;
+
+var passed = 0;
+function test(name, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(function () {
+      passed++;
+      console.log("  [PASS] " + name);
+    })
+    .catch(function (err) {
+      console.error("  [FAIL] " + name + "\n    -> " + (err && err.stack ? err.stack : err));
+      process.exit(1);
+    });
+}
+
+function encodeWordBase31(w) {
+  var low = String(w || "").toLowerCase();
+  if (low.length < 2 || low.length > 8) return -1;
+  var acc = 0;
+  for (var i = 0; i < low.length; i++) {
+    var code = low.charCodeAt(i) - 96;
+    if (code < 1 || code > 26) return -1;
+    acc = acc * 31 + code;
+  }
+  return acc;
+}
+
+(async function runAll() {
+  console.log("=== ProjectVault v" + Core.PV_APP_VERSION + " Automated Test Suite ===");
+  var T0 = 1798620000000;
+
+  await test("#26 Unknown future fields & higher schema numbers survive normalize + merge", function () {
+    var raw = {
+      schema: 2,
+      updatedAt: T0,
+      futureRootSetting: "keep_root",
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Custom App",
+          subtitle: "",
+          futureProjField: { ownerTag: "alpha" },
+          createdAt: T0 - 1000,
+          updatedAt: T0,
+          deletedAt: 0,
+          sections: {
+            sec_general: {
+              id: "sec_general",
+              name: "General",
+              order: 10,
+              futureSecColor: "#123456",
+              createdAt: T0 - 1000,
+              updatedAt: T0,
+              deletedAt: 0
+            }
+          },
+          notes: {
+            n1: {
+              id: "n1",
+              title: "Draft",
+              content: "Hello",
+              sectionId: "sec_general",
+              futureNoteMood: "focused",
+              createdAt: T0 - 900,
+              updatedAt: T0,
+              deletedAt: 0
+            }
+          },
+          items: {
+            i1: {
+              id: "i1",
+              title: "Ship v2",
+              bucket: "todo",
+              notes: "",
+              sectionId: "sec_general",
+              futureEstHours: 6,
+              createdAt: T0 - 800,
+              updatedAt: T0,
+              deletedAt: 0
+            }
+          }
+        }
+      }
+    };
+
+    var norm = Core.normalizeVault(raw, T0);
+    assert.strictEqual(norm.schema, 2);
+    assert.strictEqual(norm.futureRootSetting, "keep_root");
+    assert.deepStrictEqual(norm.projects.p1.futureProjField, { ownerTag: "alpha" });
+    assert.strictEqual(norm.projects.p1.sections.sec_general.futureSecColor, "#123456");
+    assert.strictEqual(norm.projects.p1.notes.n1.futureNoteMood, "focused");
+    assert.strictEqual(norm.projects.p1.items.i1.futureEstHours, 6);
+
+    var olderEdit = JSON.parse(JSON.stringify(norm));
+    delete olderEdit.projects.p1.items.i1.futureEstHours;
+    olderEdit.projects.p1.items.i1.bucket = "done";
+    olderEdit.projects.p1.items.i1.updatedAt = T0 + 500;
+
+    var merged = Core.mergeVaults(norm, olderEdit, { nowMs: T0 + 600 }).merged;
+    assert.strictEqual(merged.projects.p1.items.i1.bucket, "done");
+    assert.strictEqual(merged.projects.p1.items.i1.futureEstHours, 6);
+  });
+
+  await test("#9 Moving a task by hand to General sticks across multiple syncs", function () {
+    var remote = {
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p_norm: {
+          id: "p_norm",
+          name: "Study App",
+          subtitle: "",
+          createdAt: T0 - 5000,
+          updatedAt: T0,
+          deletedAt: 0,
+          sections: {
+            sec_general: { id: "sec_general", name: "General", order: 10, createdAt: T0 - 5000, updatedAt: T0, deletedAt: 0 },
+            sec_ui: { id: "sec_ui", name: "UI", order: 20, createdAt: T0 - 4000, updatedAt: T0, deletedAt: 0 }
+          },
+          notes: {},
+          items: {
+            t1: {
+              id: "t1",
+              title: "Button alignment",
+              bucket: "todo",
+              notes: "",
+              sectionId: "sec_ui",
+              sectionManual: true,
+              createdAt: T0 - 3000,
+              updatedAt: T0,
+              deletedAt: 0
+            }
+          }
+        }
+      }
+    };
+
+    var local = JSON.parse(JSON.stringify(remote));
+    local.projects.p_norm.items.t1.sectionId = "sec_general";
+    local.projects.p_norm.items.t1.sectionManual = true;
+    local.projects.p_norm.items.t1.updatedAt = T0 + 1000;
+
+    var sync1 = Core.mergeVaults(local, remote, { nowMs: T0 + 1500 }).merged;
+    assert.strictEqual(sync1.projects.p_norm.items.t1.sectionId, "sec_general");
+
+    var sync2 = Core.mergeVaults(sync1, remote, { nowMs: T0 + 2000 }).merged;
+    assert.strictEqual(sync2.projects.p_norm.items.t1.sectionId, "sec_general");
+  });
+
+  await test("#10 Device clock 5 minutes ahead clamps to current server time (never 2023) and wins over older cloud data", function () {
+    var cloudVault = {
+      schema: 1,
+      updatedAt: T0 - 60000,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Clock Test",
+          subtitle: "",
+          createdAt: T0 - 120000,
+          updatedAt: T0 - 60000,
+          deletedAt: 0,
+          notes: {
+            n1: {
+              id: "n1",
+              title: "Main",
+              content: "Old cloud text",
+              sectionId: "sec_general",
+              createdAt: T0 - 120000,
+              updatedAt: T0 - 60000,
+              deletedAt: 0
+            }
+          },
+          items: {}
+        }
+      }
+    };
+
+    var fastDeviceVault = JSON.parse(JSON.stringify(cloudVault));
+    fastDeviceVault.projects.p1.notes.n1.content = "Edited on fast-clock device";
+    fastDeviceVault.projects.p1.notes.n1.updatedAt = T0 + 5 * 60 * 1000;
+
+    var res = Core.mergeVaults(fastDeviceVault, cloudVault, {
+      nowMs: T0,
+      baseNotes: { "p1::n1": { content: "Old cloud text", updatedAt: T0 - 60000 } }
+    });
+    var mergedNote = res.merged.projects.p1.notes.n1;
+    assert.strictEqual(mergedNote.content, "Edited on fast-clock device");
+    assert.strictEqual(mergedNote.updatedAt, T0);
+    assert.ok(mergedNote.updatedAt > 1750000000000, "Timestamp must never drop to 2023");
+  });
+
+  await test("#11 Untouched 'My First Project' on a new device is dropped when cloud has real projects", function () {
+    var freshBootLocal = Core.createEmptyVault({ nowMs: T0 + 500, isAutoStarter: true });
+    var starterIds = Object.keys(freshBootLocal.projects);
+    assert.strictEqual(starterIds.length, 1);
+    assert.strictEqual(Core.isUntouchedStarterProject(freshBootLocal.projects[starterIds[0]]), true);
+
+    var cloudWithReal = {
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        proj_real: {
+          id: "proj_real",
+          name: "Real Cloud Project",
+          subtitle: "",
+          createdAt: T0 - 5000,
+          updatedAt: T0,
+          deletedAt: 0,
+          notes: {},
+          items: {}
+        }
+      }
+    };
+
+    var merged = Core.mergeVaults(freshBootLocal, cloudWithReal, { nowMs: T0 + 600 }).merged;
+    var live = Core.getLiveProjectsFrom(merged);
+    assert.strictEqual(live.length, 1);
+    assert.strictEqual(live[0].id, "proj_real");
+  });
+
+  await test("#13 Offline edits to the same note on two devices keep both (creates Conflict Copy + History)", function () {
+    var baseVault = {
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Notes Sync",
+          subtitle: "",
+          createdAt: T0 - 9000,
+          updatedAt: T0,
+          deletedAt: 0,
+          notes: {
+            n1: {
+              id: "n1",
+              title: "Architecture",
+              content: "Base v1",
+              sectionId: "sec_general",
+              createdAt: T0 - 9000,
+              updatedAt: T0,
+              deletedAt: 0
+            }
+          },
+          items: {}
+        }
+      }
+    };
+    var baseMap = Core.extractNotesBaseMap(Core.normalizeVault(baseVault, T0));
+
+    var phoneVault = JSON.parse(JSON.stringify(baseVault));
+    phoneVault.projects.p1.notes.n1.content = "Phone offline paragraph";
+    phoneVault.projects.p1.notes.n1.updatedAt = T0 + 1000;
+
+    var pcVault = JSON.parse(JSON.stringify(baseVault));
+    pcVault.projects.p1.notes.n1.content = "PC offline paragraph";
+    pcVault.projects.p1.notes.n1.updatedAt = T0 + 2000;
+
+    var res = Core.mergeVaults(pcVault, phoneVault, { nowMs: T0 + 3000, baseNotes: baseMap });
+    assert.strictEqual(res.conflicts.length, 1);
+
+    var liveNotes = Core.getLiveNotes(res.merged.projects.p1, "all");
+    assert.strictEqual(liveNotes.length, 2);
+    var contents = liveNotes.map(function (n) { return n.content; });
+    assert.ok(contents.indexOf("PC offline paragraph") >= 0);
+    assert.ok(contents.indexOf("Phone offline paragraph") >= 0);
+  });
+
+  await test("#14 & #17 ETag sync engine skips PUT on 304/idle and retries cleanly on HTTP 412 concurrent save", async function () {
+    var serverState = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: Core.createStarterProject("Shared App", "", { id: "p1", nowMs: T0, isAutoStarter: false })
+      }
+    }, T0);
+    var serverEtag = "etag_v1";
+    var putCalls = 0;
+
+    var devAVault = JSON.parse(JSON.stringify(serverState));
+    var syncedFp = Core.vaultContentFingerprint(devAVault);
+
+    var idleRes = await Core.runEtagSyncEngine({
+      getLocalVault: function () { return devAVault; },
+      setLocalVault: function (v) { devAVault = v; },
+      lastSyncedEtag: serverEtag,
+      lastSyncedFingerprint: syncedFp,
+      nowMs: T0 + 100,
+      httpGet: function (hdrs) {
+        assert.strictEqual(hdrs["If-None-Match"], "etag_v1");
+        return Promise.resolve({ status: 304, etag: serverEtag, data: null });
+      },
+      httpPut: function () {
+        putCalls++;
+        return Promise.resolve({ status: 200, etag: "etag_v2", data: null });
+      }
+    });
+    assert.strictEqual(idleRes.skippedPut, true);
+    assert.strictEqual(idleRes.localChanged, false);
+    assert.strictEqual(putCalls, 0);
+
+    devAVault.projects.p1.items.itemA = {
+      id: "itemA", title: "From Device A", bucket: "todo", notes: "", sectionId: "sec_general",
+      sectionManual: true, createdAt: T0 + 500, updatedAt: T0 + 500, deletedAt: 0
+    };
+
+    var injectedConcurrentSave = false;
+    var raceRes = await Core.runEtagSyncEngine({
+      getLocalVault: function () { return devAVault; },
+      setLocalVault: function (v) { devAVault = v; },
+      lastSyncedEtag: serverEtag,
+      lastSyncedFingerprint: syncedFp,
+      nowMs: T0 + 600,
+      httpGet: function () {
+        return Promise.resolve({
+          status: 200,
+          etag: serverEtag,
+          data: JSON.parse(JSON.stringify(serverState))
+        });
+      },
+      httpPut: function (body, hdrs) {
+        putCalls++;
+        if (!injectedConcurrentSave) {
+          injectedConcurrentSave = true;
+          serverState.projects.p1.items.itemB = {
+            id: "itemB", title: "From Device B", bucket: "idea", notes: "", sectionId: "sec_general",
+            sectionManual: true, createdAt: T0 + 550, updatedAt: T0 + 550, deletedAt: 0
+          };
+          serverEtag = "etag_v2_from_B";
+          assert.strictEqual(hdrs["if-match"], "etag_v1");
+          return Promise.resolve({ status: 412, etag: serverEtag, data: null });
+        }
+        assert.strictEqual(hdrs["if-match"], "etag_v2_from_B");
+        serverState = JSON.parse(JSON.stringify(body));
+        serverEtag = "etag_v3_merged";
+        return Promise.resolve({ status: 200, etag: serverEtag, data: serverState });
+      }
+    });
+
+    assert.strictEqual(raceRes.attempts, 2);
+    assert.ok(serverState.projects.p1.items.itemA, "Device A item preserved");
+    assert.ok(serverState.projects.p1.items.itemB, "Device B concurrent item preserved");
+  });
+
+  await test("#15 & Idea r3 Strict import validation rejects wrong JSONs and selective import applies only chosen items", function () {
+    assert.strictEqual(Core.validateImportPayload({ name: "pkg", version: "1.0.0" }).ok, false);
+    assert.strictEqual(Core.validateImportPayload([]).ok, false);
+    assert.strictEqual(Core.validateImportPayload({ projects: {} }).ok, false);
+
+    var cur = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: Core.createStarterProject("Alpha", "", { id: "p1", nowMs: T0, isAutoStarter: false })
+      }
+    }, T0);
+
+    var incoming = JSON.parse(JSON.stringify(cur));
+    incoming.projects.p1.items.keep_me = {
+      id: "keep_me", title: "Import This", bucket: "todo", notes: "", sectionId: "sec_general",
+      createdAt: T0 + 100, updatedAt: T0 + 100, deletedAt: 0
+    };
+    incoming.projects.p1.items.skip_me = {
+      id: "skip_me", title: "Skip This", bucket: "idea", notes: "", sectionId: "sec_general",
+      createdAt: T0 + 100, updatedAt: T0 + 100, deletedAt: 0
+    };
+
+    var preview = Core.buildImportPreview(cur, incoming, T0 + 200);
+    assert.strictEqual(preview.ok, true);
+    assert.strictEqual(preview.summary.newItems, 2);
+
+    var applied = Core.applySelectiveImport(
+      cur,
+      incoming,
+      { "item::p1::keep_me": true, "item::p1::skip_me": false },
+      { nowMs: T0 + 300 }
+    );
+    assert.ok(applied.merged.projects.p1.items.keep_me);
+    assert.ok(!applied.merged.projects.p1.items.skip_me);
+  });
+
+  await test("#24 & #25 Arabic Unicode slugify and local calendar date formatting", function () {
+    var arabicName = "\u0645\u0634\u0631\u0648\u0639 \u062c\u062f\u064a\u062f 2026";
+    var expectedSlug = "\u0645\u0634\u0631\u0648\u0639_\u062c\u062f\u064a\u062f_2026";
+    assert.strictEqual(Core.slugify(arabicName), expectedSlug);
+    var localDay = Core.localDateYmd(new Date(2026, 11, 30, 0, 30, 0));
+    assert.strictEqual(localDay, "2026-12-30");
+  });
+
+  await test("Ideas r1, r2, r5, r6, r7: 30-day Trash restore, Note History diff, Pin/Order sort, and Markdown checklist toggle", function () {
+    var v = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: Core.createStarterProject("Main", "", { id: "p1", nowMs: T0, isAutoStarter: false })
+      }
+    }, T0);
+    v.projects.p1.items.del1 = {
+      id: "del1", title: "Deleted Task", bucket: "todo", notes: "", sectionId: "sec_general",
+      createdAt: T0 - 1000, updatedAt: T0 - 100, deletedAt: T0 - 100
+    };
+    var trash = Core.getTrashEntries(v, T0, 30);
+    assert.strictEqual(trash.length, 1);
+    Core.restoreTrashEntry(v, trash[0], T0 + 50);
+    assert.strictEqual(v.projects.p1.items.del1.deletedAt, 0);
+
+    var note = { id: "n1", title: "Spec", content: "Line 1\nLine 2 new", history: [] };
+    Core.pushNoteHistory(note, "Spec", "Line 1\nLine 2 old", T0);
+    assert.strictEqual(note.history.length, 1);
+    var d = Core.diffLines(note.history[0].content, note.content);
+    assert.ok(d.some(function (x) { return x.type === "del" && x.line === "Line 2 old"; }));
+    assert.ok(d.some(function (x) { return x.type === "add" && x.line === "Line 2 new"; }));
+
+    var sorted = Core.sortBucketItems([
+      { id: "a", pinned: false, order: 20, updatedAt: 500 },
+      { id: "b", pinned: false, order: 10, updatedAt: 100 },
+      { id: "c", pinned: true, order: 99, updatedAt: 50 }
+    ]);
+    assert.deepStrictEqual(sorted.map(function (x) { return x.id; }), ["c", "b", "a"]);
+
+    var md = "# Heading\n<script>alert(1)</script>\n- [ ] Test step 1\n```ps1\ncargo test\n```";
+    var rendered = Core.renderMarkdownHtml(md);
+    assert.ok(rendered.html.indexOf("<script>") === -1, "Raw script tag must be escaped");
+    assert.strictEqual(rendered.codeBlocks[0], "cargo test");
+    var toggled = Core.toggleMarkdownChecklistLine(md, 2);
+    assert.ok(toggled.indexOf("- [x] Test step 1") >= 0);
+  });
+
+  await test("#30 ZM Core section rules classify #284+ tasks accurately", function () {
+    assert.strictEqual(
+      Presets.classifyText("zm_core", "#290 Add historical ping latency comparison chart", ""),
+      "sec_zm_ping"
+    );
+    assert.strictEqual(
+      Presets.classifyText("zm_core", "#291 WebResourceRequested live stream shield tweak", ""),
+      "sec_zm_websites"
+    );
+    assert.strictEqual(
+      Presets.classifyText("zm_core", "#292 ETW 1% Low HUD graph in overlay.html", ""),
+      "sec_zm_perf"
+    );
+  });
+
+  await test("#6 Public web/ files contain zero Windows user paths, Bluetooth MACs, or personal tokens", function () {
+    var genericPatterns = [
+      /[A-Za-z]:\\+Users\\+/i,
+      /[A-Za-z]:\/+Users\/+/i,
+      /\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/
+    ];
+    var blockedCodes = { 197: true, 783250: true, 148266544864: true };
+    var webDir = path.join(__dirname, "..", "web");
+
+    ["index.html", "section-presets.js", "vault-core.js", "app.js", "sw.js", "manifest.json"].forEach(function (fname) {
+      var full = path.join(webDir, fname);
+      if (!fs.existsSync(full)) return;
+      var txt = fs.readFileSync(full, "utf8");
+      genericPatterns.forEach(function (re) {
+        assert.strictEqual(re.test(txt), false, "Forbidden path/MAC pattern in web/" + fname);
+      });
+      var words = txt.match(/\b[A-Za-z]{2,8}\b/g) || [];
+      for (var i = 0; i < words.length; i++) {
+        var c = encodeWordBase31(words[i]);
+        assert.strictEqual(Boolean(blockedCodes[c]), false, "Forbidden personal token in web/" + fname);
+      }
+    });
+  });
+
+  console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
+})();

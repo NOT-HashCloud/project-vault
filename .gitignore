@@ -1,0 +1,36 @@
+# Rust / Tauri build outputs, generated schemas & binaries (#5)
+src-tauri/target/
+src-tauri/gen/
+src-tauri/Cargo.lock
+*.exe
+*.msi
+*.pdb
+
+# Android / Capacitor build outputs & private signing keys (#3, #5)
+node_modules/
+android/
+ci/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p12
+
+# Local vault exports, backups & handoffs (never upload private data — #5, #6)
+*vault*.json
+*backup*.json
+*_project_*.json
+*_handoff_*.md
+*.bak
+
+# Keep required repo configuration JSONs tracked
+!package.json
+!package-lock.json
+!capacitor.config.json
+!web/manifest.json
+!src-tauri/tauri.conf.json
+!src-tauri/capabilities/*.json
+
+# OS metadata
+.DS_Store
+Thumbs.db

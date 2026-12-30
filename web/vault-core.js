@@ -1,0 +1,1679 @@
+// ProjectVault v1.3.0 -- Pure Vault Normalization, Conflict-Safe Merge, ETag Sync & Markdown Core
+// Shared between Browser/Tauri/Capacitor UI (window.PV_CORE) and Node unit tests (tests/test-sync.js).
+// Covers Fixes #9-#15, #17, #21, #24-#27, #29 and Ideas #09, r1, r2, r3, r5, r6, r7.
+(function () {
+  "use strict";
+
+  var PV_APP_VERSION = "1.3.0";
+  var CURRENT_SCHEMA = 1;
+  var MAX_NOTE_HISTORY = 10;
+  var DEFAULT_TRASH_DAYS = 30;
+  var BUCKET_ORDER = ["idea", "todo", "test", "done"];
+  var BUCKET_LABELS = {
+    idea: "Ideas",
+    todo: "To Do (Not Done)",
+    test: "To Be Tested",
+    done: "Done"
+  };
+  var PRIORITY_ORDER = ["", "low", "med", "high", "crit"];
+  var PRIORITY_LABELS = {
+    "": "None",
+    low: "Low",
+    med: "Medium",
+    high: "High",
+    crit: "Critical"
+  };
+
+  var serverTimeOffsetMs = 0;
+
+  function setServerTimeOffset(offsetMs) {
+    var n = Number(offsetMs);
+    if (Number.isFinite(n)) {
+      serverTimeOffsetMs = Math.round(n);
+    }
+  }
+
+  function getServerTimeOffset() {
+    return serverTimeOffsetMs;
+  }
+
+  function trustedNowMs() {
+    return Math.round(Date.now() + serverTimeOffsetMs);
+  }
+
+  function uid(prefix) {
+    return (
+      String(prefix || "id") +
+      "_" +
+      trustedNowMs().toString(36) +
+      "_" +
+      Math.random().toString(36).slice(2, 8)
+    );
+  }
+
+  // FIX #10: Clamp future timestamps (>60s ahead of server-corrected time) to current ref time, NEVER to 2023.
+  function sanitizeTs(ts, nowRef) {
+    var n = Number(ts) || 0;
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    if (n > ref + 60000) {
+      return ref;
+    }
+    return Math.round(n);
+  }
+
+  function nextStamp(prevTs, nowRef) {
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var cleanPrev = sanitizeTs(prevTs, ref);
+    return ref > cleanPrev ? ref : cleanPrev + 1;
+  }
+
+  // FIX #25: Always use local calendar date instead of UTC toISOString() so post-midnight exports match local day.
+  function localDateYmd(msOrDate) {
+    var d = msOrDate instanceof Date ? msOrDate : new Date(Number(msOrDate) > 0 ? Number(msOrDate) : trustedNowMs());
+    var y = d.getFullYear();
+    var m = String(d.getMonth() + 1);
+    if (m.length < 2) m = "0" + m;
+    var day = String(d.getDate());
+    if (day.length < 2) day = "0" + day;
+    return y + "-" + m + "-" + day;
+  }
+
+  // FIX #24: Preserve Arabic and all Unicode letters/numbers in exported file names.
+  function slugify(str) {
+    var raw = String(str == null ? "" : str).trim();
+    if (!raw) return "project";
+    var cleaned = raw
+      .replace(/[<>:"/\\|?*\x00-\x1F]+/g, " ")
+      .replace(/[^\p{L}\p{N}\u0600-\u06FF._-]+/gu, "_")
+      .replace(/_+/g, "_")
+      .replace(/^[._-]+|[._-]+$/g, "");
+    return cleaned || "project";
+  }
+
+  function escHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  // FIX #26: Shallow-clone objects safely (blocking prototype pollution) so unknown future fields survive.
+  function clonePreserveUnknown(obj) {
+    var out = {};
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+    var keys = Object.keys(obj);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[k] = obj[k];
+    }
+    return out;
+  }
+
+  function mergeUnknownFields(loseObj, winObj) {
+    var base = clonePreserveUnknown(loseObj);
+    var top = clonePreserveUnknown(winObj);
+    Object.keys(top).forEach(function (k) {
+      base[k] = top[k];
+    });
+    return base;
+  }
+
+  function getPresetsApi() {
+    var rootObj = typeof window !== "undefined" ? window : globalThis;
+    return rootObj.PV_SECTION_PRESETS || null;
+  }
+
+  // ---------------- Note Version History & Line Diff (Idea r2) ----------------
+  function normalizeHistoryArray(rawHist, nowRef) {
+    if (!Array.isArray(rawHist)) return [];
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var out = [];
+    for (var i = 0; i < rawHist.length; i++) {
+      var h = rawHist[i];
+      if (!h || typeof h !== "object") continue;
+      var c = String(h.content == null ? "" : h.content);
+      if (!c.trim()) continue;
+      out.push({
+        ts: sanitizeTs(h.ts, ref) || ref,
+        title: String(h.title || "Draft"),
+        content: c
+      });
+    }
+    if (out.length > MAX_NOTE_HISTORY) {
+      out = out.slice(out.length - MAX_NOTE_HISTORY);
+    }
+    return out;
+  }
+
+  function pushNoteHistory(note, prevTitle, prevContent, prevTs) {
+    if (!note || typeof note !== "object") return false;
+    var oldTxt = String(prevContent == null ? "" : prevContent);
+    if (!oldTxt.trim()) return false;
+    if (oldTxt === String(note.content || "")) return false;
+    if (!Array.isArray(note.history)) note.history = [];
+    var last = note.history.length > 0 ? note.history[note.history.length - 1] : null;
+    if (last && last.content === oldTxt) return false;
+    note.history.push({
+      ts: Number(prevTs) > 0 ? Number(prevTs) : trustedNowMs(),
+      title: String(prevTitle || note.title || "Draft"),
+      content: oldTxt
+    });
+    if (note.history.length > MAX_NOTE_HISTORY) {
+      note.history = note.history.slice(note.history.length - MAX_NOTE_HISTORY);
+    }
+    return true;
+  }
+
+  function diffLines(oldText, newText) {
+    var a = String(oldText || "").replace(/\r\n/g, "\n").split("\n");
+    var b = String(newText || "").replace(/\r\n/g, "\n").split("\n");
+    if (a.length * b.length > 250000) {
+      var simple = [];
+      var maxL = Math.max(a.length, b.length);
+      for (var si = 0; si < maxL; si++) {
+        if (si < a.length && si < b.length && a[si] === b[si]) {
+          simple.push({ type: "same", line: a[si] });
+        } else {
+          if (si < a.length) simple.push({ type: "del", line: a[si] });
+          if (si < b.length) simple.push({ type: "add", line: b[si] });
+        }
+      }
+      return simple;
+    }
+
+    var n = a.length;
+    var m = b.length;
+    var dp = new Array(n + 1);
+    for (var i = 0; i <= n; i++) {
+      dp[i] = new Int32Array(m + 1);
+    }
+    for (var i2 = n - 1; i2 >= 0; i2--) {
+      for (var j2 = m - 1; j2 >= 0; j2--) {
+        if (a[i2] === b[j2]) dp[i2][j2] = dp[i2 + 1][j2 + 1] + 1;
+        else dp[i2][j2] = Math.max(dp[i2 + 1][j2], dp[i2][j2 + 1]);
+      }
+    }
+
+    var out = [];
+    var x = 0;
+    var y = 0;
+    while (x < n && y < m) {
+      if (a[x] === b[y]) {
+        out.push({ type: "same", line: a[x] });
+        x++;
+        y++;
+      } else if (dp[x + 1][y] >= dp[x][y + 1]) {
+        out.push({ type: "del", line: a[x] });
+        x++;
+      } else {
+        out.push({ type: "add", line: b[y] });
+        y++;
+      }
+    }
+    while (x < n) {
+      out.push({ type: "del", line: a[x++] });
+    }
+    while (y < m) {
+      out.push({ type: "add", line: b[y++] });
+    }
+    return out;
+  }
+
+  // ---------------- Project, Section, Note & Item Helpers ----------------
+  function getLiveSections(proj) {
+    if (!proj || !proj.sections) return [];
+    var list = [];
+    Object.keys(proj.sections).forEach(function (sid) {
+      var s = proj.sections[sid];
+      if (s && !s.deletedAt) list.push(s);
+    });
+    list.sort(function (a, b) {
+      var oa = Number.isFinite(Number(a.order)) ? Number(a.order) : 9999;
+      var ob = Number.isFinite(Number(b.order)) ? Number(b.order) : 9999;
+      if (oa !== ob) return oa - ob;
+      var ca = Number(a.createdAt) || 0;
+      var cb = Number(b.createdAt) || 0;
+      if (ca !== cb) return ca - cb;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    return list;
+  }
+
+  function getSectionOrderRank(proj, secId) {
+    if (!proj || !proj.sections || !proj.sections[secId]) return 9999;
+    var ord = Number(proj.sections[secId].order);
+    return Number.isFinite(ord) ? ord : 9999;
+  }
+
+  function getLiveProjectsFrom(vaultObj) {
+    if (!vaultObj || !vaultObj.projects) return [];
+    var list = [];
+    Object.keys(vaultObj.projects).forEach(function (pid) {
+      var p = vaultObj.projects[pid];
+      if (p && !p.deletedAt) list.push(p);
+    });
+    list.sort(function (a, b) {
+      var ca = Number(a.createdAt) || 0;
+      var cb = Number(b.createdAt) || 0;
+      if (ca !== cb) return ca - cb;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    return list;
+  }
+
+  function getLiveNotes(proj, filterSecId) {
+    if (!proj || !proj.notes) return [];
+    var list = [];
+    Object.keys(proj.notes).forEach(function (nid) {
+      var n = proj.notes[nid];
+      if (!n || n.deletedAt) return;
+      if (filterSecId && filterSecId !== "all" && n.sectionId !== filterSecId) return;
+      list.push(n);
+    });
+    list.sort(function (a, b) {
+      if (!filterSecId || filterSecId === "all") {
+        var ra = getSectionOrderRank(proj, a.sectionId);
+        var rb = getSectionOrderRank(proj, b.sectionId);
+        if (ra !== rb) return ra - rb;
+      }
+      var ca = Number(a.createdAt) || 0;
+      var cb = Number(b.createdAt) || 0;
+      if (ca !== cb) return ca - cb;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    return list;
+  }
+
+  // Idea r5 & r6: Pinned first -> custom numeric drag order -> updatedAt desc -> id
+  function sortBucketItems(items) {
+    return items.slice().sort(function (a, b) {
+      var pa = a.pinned ? 1 : 0;
+      var pb = b.pinned ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+
+      var hasOa = a.order !== null && a.order !== undefined && a.order !== "" && Number.isFinite(Number(a.order));
+      var hasOb = b.order !== null && b.order !== undefined && b.order !== "" && Number.isFinite(Number(b.order));
+      if (hasOa && hasOb) {
+        var diffOrd = Number(a.order) - Number(b.order);
+        if (diffOrd !== 0) return diffOrd;
+      } else if (hasOa !== hasOb) {
+        return hasOa ? 1 : -1;
+      }
+
+      var ua = Number(a.updatedAt) || 0;
+      var ub = Number(b.updatedAt) || 0;
+      if (ub !== ua) return ub - ua;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+  }
+
+  function getLiveItems(proj, filterSecId) {
+    if (!proj || !proj.items) return [];
+    var list = [];
+    Object.keys(proj.items).forEach(function (iid) {
+      var it = proj.items[iid];
+      if (!it || it.deletedAt) return;
+      if (filterSecId && filterSecId !== "all" && it.sectionId !== filterSecId) return;
+      list.push(it);
+    });
+    return sortBucketItems(list);
+  }
+
+  // FIX #11: Detect untouched auto-created starter projects so new devices never upload "My First Project"
+  function isUntouchedStarterProject(proj) {
+    if (!proj || proj.deletedAt) return false;
+    if (!proj.isStarter) return false;
+    if (String(proj.name || "") !== "My First Project" || String(proj.subtitle || "").trim() !== "") {
+      return false;
+    }
+    var liveItems = getLiveItems(proj, "all");
+    if (liveItems.length > 0) return false;
+    var liveSecs = getLiveSections(proj);
+    if (liveSecs.length > 1) return false;
+    var liveNotes = getLiveNotes(proj, "all");
+    if (liveNotes.length > 1) return false;
+    if (liveNotes.length === 1 && String(liveNotes[0].content || "").trim() !== "") return false;
+    return true;
+  }
+
+  function ensureFallbackSectionIntegrity(proj, refTs) {
+    if (!proj || proj.deletedAt) return false;
+    var changed = false;
+    var ts = Number(refTs) > 0 ? Number(refTs) : trustedNowMs();
+    if (!proj.sections || typeof proj.sections !== "object") {
+      proj.sections = {};
+    }
+
+    var liveSecs = getLiveSections(proj);
+    if (liveSecs.length === 0) {
+      proj.sections.sec_general = {
+        id: "sec_general",
+        name: "General",
+        order: 10,
+        createdAt: proj.createdAt || ts,
+        updatedAt: ts,
+        deletedAt: 0
+      };
+      liveSecs = getLiveSections(proj);
+      changed = true;
+    }
+
+    var validMap = {};
+    for (var i = 0; i < liveSecs.length; i++) {
+      validMap[liveSecs[i].id] = liveSecs[i];
+    }
+    var defaultSecId = liveSecs[0].id;
+
+    Object.keys(proj.notes || {}).forEach(function (nid) {
+      var n = proj.notes[nid];
+      if (!n || n.deletedAt) return;
+      if (!n.sectionId || !validMap[n.sectionId]) {
+        n.sectionId = defaultSecId;
+        changed = true;
+      }
+    });
+
+    Object.keys(proj.items || {}).forEach(function (iid) {
+      var it = proj.items[iid];
+      if (!it || it.deletedAt) return;
+      if (!it.sectionId || !validMap[it.sectionId]) {
+        it.sectionId = defaultSecId;
+        changed = true;
+      }
+    });
+
+    return changed;
+  }
+
+  function createStarterProject(name, subtitle, opts) {
+    var options = opts || {};
+    var t = Number(options.nowMs) > 0 ? Number(options.nowMs) : trustedNowMs();
+    var secId = "sec_general";
+    var sections = {};
+    sections[secId] = {
+      id: secId,
+      name: "General",
+      order: 10,
+      createdAt: t,
+      updatedAt: t,
+      deletedAt: 0
+    };
+    var noteId = uid("note");
+    var notes = {};
+    notes[noteId] = {
+      id: noteId,
+      title: "Main Draft",
+      content: "",
+      sectionId: secId,
+      sectionManual: false,
+      history: [],
+      createdAt: t,
+      updatedAt: t,
+      deletedAt: 0
+    };
+    var proj = {
+      id: options.id || uid("proj"),
+      name: name || "My First Project",
+      subtitle: subtitle || "",
+      isStarter: Boolean(options.isAutoStarter),
+      sections: sections,
+      notes: notes,
+      items: {},
+      createdAt: t,
+      updatedAt: t,
+      deletedAt: 0
+    };
+    var presets = getPresetsApi();
+    if (presets && !proj.isStarter) {
+      presets.applyPresetToProject(proj, function (prev) { return nextStamp(prev, t); }, false);
+    }
+    ensureFallbackSectionIntegrity(proj, t);
+    return proj;
+  }
+
+  function createEmptyVault(opts) {
+    var options = opts || {};
+    var t = Number(options.nowMs) > 0 ? Number(options.nowMs) : trustedNowMs();
+    var p = createStarterProject("My First Project", "", {
+      nowMs: t,
+      isAutoStarter: options.isAutoStarter !== false
+    });
+    var projects = {};
+    projects[p.id] = p;
+    return {
+      schema: CURRENT_SCHEMA,
+      updatedAt: t,
+      projects: projects
+    };
+  }
+
+  function normalizePriority(val) {
+    var s = String(val || "").toLowerCase().trim();
+    return PRIORITY_ORDER.indexOf(s) >= 0 ? s : "";
+  }
+
+  function normalizeDueDate(val) {
+    var s = String(val || "").trim();
+    return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : "";
+  }
+
+  function normalizeOrderVal(val) {
+    if (val === null || val === undefined || val === "") return null;
+    var n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function sanitizeRawVault(raw, nowRef) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.projects || typeof raw.projects !== "object") {
+      return raw;
+    }
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var rootCopy = clonePreserveUnknown(raw);
+    var cleanProjects = {};
+
+    Object.keys(raw.projects).forEach(function (pid) {
+      var p = raw.projects[pid];
+      if (!p || typeof p !== "object" || Array.isArray(p)) return;
+      var pCopy = clonePreserveUnknown(p);
+
+      var cSections = {};
+      if (p.sections && typeof p.sections === "object") {
+        Object.keys(p.sections).forEach(function (sid) {
+          var s = p.sections[sid];
+          if (!s || typeof s !== "object" || Array.isArray(s)) return;
+          var sCopy = clonePreserveUnknown(s);
+          sCopy.id = s.id || sid;
+          sCopy.name = String(s.name || "General");
+          sCopy.order = Number.isFinite(Number(s.order)) ? Number(s.order) : 10;
+          sCopy.createdAt = sanitizeTs(s.createdAt, ref);
+          sCopy.updatedAt = sanitizeTs(s.updatedAt, ref);
+          sCopy.deletedAt = sanitizeTs(s.deletedAt, ref);
+          cSections[sid] = sCopy;
+        });
+      }
+
+      var cNotes = {};
+      if (p.notes && typeof p.notes === "object") {
+        Object.keys(p.notes).forEach(function (nid) {
+          var n = p.notes[nid];
+          if (!n || typeof n !== "object" || Array.isArray(n)) return;
+          var nCopy = clonePreserveUnknown(n);
+          nCopy.id = n.id || nid;
+          nCopy.title = n.title;
+          nCopy.content = n.content;
+          nCopy.sectionId = String(n.sectionId || "");
+          nCopy.sectionManual = Boolean(n.sectionManual);
+          nCopy.history = normalizeHistoryArray(n.history, ref);
+          nCopy.createdAt = sanitizeTs(n.createdAt, ref);
+          nCopy.updatedAt = sanitizeTs(n.updatedAt, ref);
+          nCopy.deletedAt = sanitizeTs(n.deletedAt, ref);
+          cNotes[nid] = nCopy;
+        });
+      }
+
+      var cItems = {};
+      if (p.items && typeof p.items === "object") {
+        Object.keys(p.items).forEach(function (iid) {
+          var it = p.items[iid];
+          if (!it || typeof it !== "object" || Array.isArray(it)) return;
+          var iCopy = clonePreserveUnknown(it);
+          iCopy.id = it.id || iid;
+          iCopy.title = it.title;
+          iCopy.bucket = it.bucket;
+          iCopy.notes = it.notes;
+          iCopy.sectionId = String(it.sectionId || "");
+          iCopy.sectionManual = Boolean(it.sectionManual);
+          iCopy.priority = normalizePriority(it.priority);
+          iCopy.pinned = Boolean(it.pinned);
+          iCopy.dueDate = normalizeDueDate(it.dueDate);
+          iCopy.order = normalizeOrderVal(it.order);
+          iCopy.createdAt = sanitizeTs(it.createdAt, ref);
+          iCopy.updatedAt = sanitizeTs(it.updatedAt, ref);
+          iCopy.deletedAt = sanitizeTs(it.deletedAt, ref);
+          cItems[iid] = iCopy;
+        });
+      }
+
+      pCopy.id = p.id || pid;
+      pCopy.name = p.name;
+      pCopy.subtitle = p.subtitle;
+      pCopy.isStarter = Boolean(p.isStarter);
+      pCopy.createdAt = sanitizeTs(p.createdAt, ref);
+      pCopy.updatedAt = sanitizeTs(p.updatedAt, ref);
+      pCopy.deletedAt = sanitizeTs(p.deletedAt, ref);
+      pCopy.sections = cSections;
+      pCopy.notes = cNotes;
+      pCopy.items = cItems;
+      cleanProjects[pid] = pCopy;
+    });
+
+    rootCopy.schema = Math.max(CURRENT_SCHEMA, Number(raw.schema) || CURRENT_SCHEMA);
+    rootCopy.updatedAt = sanitizeTs(raw.updatedAt, ref) || ref;
+    rootCopy.projects = cleanProjects;
+    return rootCopy;
+  }
+
+  function normalizeVault(rawV, nowRef) {
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var v = sanitizeRawVault(rawV, ref);
+    if (!v || typeof v !== "object" || Array.isArray(v) || !v.projects || typeof v.projects !== "object") {
+      return createEmptyVault({ nowMs: ref, isAutoStarter: true });
+    }
+
+    var out = clonePreserveUnknown(v);
+    out.schema = Math.max(CURRENT_SCHEMA, Number(v.schema) || CURRENT_SCHEMA);
+    out.updatedAt = sanitizeTs(v.updatedAt, ref) || ref;
+    out.projects = {};
+
+    var presets = getPresetsApi();
+
+    Object.keys(v.projects).forEach(function (pid) {
+      var p = v.projects[pid];
+      if (!p || typeof p !== "object") return;
+      var pOut = clonePreserveUnknown(p);
+
+      var normSections = {};
+      if (p.sections && typeof p.sections === "object") {
+        Object.keys(p.sections).forEach(function (sid) {
+          var s = p.sections[sid];
+          if (!s || typeof s !== "object") return;
+          var sOut = clonePreserveUnknown(s);
+          sOut.id = s.id || sid;
+          sOut.name = String(s.name || "General");
+          sOut.order = Number.isFinite(Number(s.order)) ? Number(s.order) : 10;
+          sOut.createdAt = sanitizeTs(s.createdAt, ref);
+          sOut.updatedAt = sanitizeTs(s.updatedAt, ref);
+          sOut.deletedAt = sanitizeTs(s.deletedAt, ref);
+          normSections[sid] = sOut;
+        });
+      }
+
+      var normNotes = {};
+      if (p.notes && typeof p.notes === "object") {
+        Object.keys(p.notes).forEach(function (nid) {
+          var n = p.notes[nid];
+          if (!n || typeof n !== "object") return;
+          var nOut = clonePreserveUnknown(n);
+          nOut.id = n.id || nid;
+          nOut.title = String(n.title || "Draft");
+          nOut.content = String(n.content || "");
+          nOut.sectionId = String(n.sectionId || "");
+          nOut.sectionManual = Boolean(n.sectionManual);
+          nOut.history = normalizeHistoryArray(n.history, ref);
+          nOut.createdAt = sanitizeTs(n.createdAt, ref);
+          nOut.updatedAt = sanitizeTs(n.updatedAt, ref);
+          nOut.deletedAt = sanitizeTs(n.deletedAt, ref);
+          normNotes[nid] = nOut;
+        });
+      }
+
+      var liveNotes = Object.keys(normNotes).filter(function (nid) {
+        return !normNotes[nid].deletedAt;
+      });
+      if (liveNotes.length === 0 && !p.deletedAt) {
+        var freshId = uid("note");
+        normNotes[freshId] = {
+          id: freshId,
+          title: "Main Draft",
+          content: "",
+          sectionId: "",
+          sectionManual: false,
+          history: [],
+          createdAt: ref,
+          updatedAt: ref,
+          deletedAt: 0
+        };
+      }
+
+      var normItems = {};
+      if (p.items && typeof p.items === "object") {
+        Object.keys(p.items).forEach(function (iid) {
+          var it = p.items[iid];
+          if (!it || typeof it !== "object") return;
+          var b = BUCKET_ORDER.indexOf(it.bucket) >= 0 ? it.bucket : "idea";
+          var iOut = clonePreserveUnknown(it);
+          iOut.id = it.id || iid;
+          iOut.title = String(it.title || "Untitled");
+          iOut.bucket = b;
+          iOut.notes = String(it.notes || "");
+          iOut.sectionId = String(it.sectionId || "");
+          iOut.sectionManual = Boolean(it.sectionManual);
+          iOut.priority = normalizePriority(it.priority);
+          iOut.pinned = Boolean(it.pinned);
+          iOut.dueDate = normalizeDueDate(it.dueDate);
+          iOut.order = normalizeOrderVal(it.order);
+          iOut.createdAt = sanitizeTs(it.createdAt, ref);
+          iOut.updatedAt = sanitizeTs(it.updatedAt, ref);
+          iOut.deletedAt = sanitizeTs(it.deletedAt, ref);
+          normItems[iid] = iOut;
+        });
+      }
+
+      pOut.id = p.id || pid;
+      pOut.name = String(p.name || "Untitled Project");
+      pOut.subtitle = String(p.subtitle || "");
+      pOut.isStarter = Boolean(p.isStarter);
+      pOut.sections = normSections;
+      pOut.notes = normNotes;
+      pOut.items = normItems;
+      pOut.createdAt = sanitizeTs(p.createdAt, ref);
+      pOut.updatedAt = sanitizeTs(p.updatedAt, ref);
+      pOut.deletedAt = sanitizeTs(p.deletedAt, ref);
+
+      if (pOut.isStarter && !isUntouchedStarterProject(pOut)) {
+        pOut.isStarter = false;
+      }
+
+      if (!pOut.deletedAt) {
+        if (presets && !pOut.isStarter) {
+          presets.applyPresetToProject(
+            pOut,
+            function (prev) { return nextStamp(prev, ref); },
+            false
+          );
+        }
+        ensureFallbackSectionIntegrity(pOut, ref);
+      }
+
+      out.projects[pid] = pOut;
+    });
+
+    var liveProjects = getLiveProjectsFrom(out);
+    if (liveProjects.length === 0) {
+      var starter = createStarterProject("My First Project", "", {
+        nowMs: ref,
+        isAutoStarter: true
+      });
+      out.projects[starter.id] = starter;
+    }
+    return out;
+  }
+
+  // ---------------- Conflict-Safe Per-Entity Merge ----------------
+  function pickNewer(a, b) {
+    if (!a) return clonePreserveUnknown(b);
+    if (!b) return clonePreserveUnknown(a);
+    var bWins = (Number(b.updatedAt) || 0) > (Number(a.updatedAt) || 0);
+    return bWins ? mergeUnknownFields(a, b) : mergeUnknownFields(b, a);
+  }
+
+  // FIX #9 & #26: Only inherit loser's sectionId when winner genuinely omitted sectionId (""),
+  // NEVER when the user moved an item or note to "sec_general".
+  function pickNewerWithSection(a, b) {
+    if (!a) return clonePreserveUnknown(b);
+    if (!b) return clonePreserveUnknown(a);
+    var bWins = (Number(b.updatedAt) || 0) > (Number(a.updatedAt) || 0);
+    var win = bWins ? b : a;
+    var lose = bWins ? a : b;
+    var copy = mergeUnknownFields(lose, win);
+    if (!copy.sectionId && lose.sectionId) {
+      copy.sectionId = lose.sectionId;
+      copy.sectionManual = Boolean(lose.sectionManual);
+    }
+    return copy;
+  }
+
+  function mergeNoteHistories(hA, hB, ref) {
+    var combined = (Array.isArray(hA) ? hA : []).concat(Array.isArray(hB) ? hB : []);
+    if (combined.length === 0) return [];
+    combined.sort(function (x, y) {
+      return (Number(x && x.ts) || 0) - (Number(y && y.ts) || 0);
+    });
+    var dedup = [];
+    for (var i = 0; i < combined.length; i++) {
+      var cur = combined[i];
+      if (!cur || typeof cur !== "object") continue;
+      var txt = String(cur.content || "");
+      if (!txt.trim()) continue;
+      if (dedup.length > 0 && dedup[dedup.length - 1].content === txt) continue;
+      dedup.push({
+        ts: sanitizeTs(cur.ts, ref) || ref,
+        title: String(cur.title || "Draft"),
+        content: txt
+      });
+    }
+    if (dedup.length > MAX_NOTE_HISTORY) {
+      dedup = dedup.slice(dedup.length - MAX_NOTE_HISTORY);
+    }
+    return dedup;
+  }
+
+  function extractNotesBaseMap(vaultObj) {
+    var map = {};
+    if (!vaultObj || !vaultObj.projects) return map;
+    Object.keys(vaultObj.projects).forEach(function (pid) {
+      var p = vaultObj.projects[pid];
+      if (!p || !p.notes) return;
+      Object.keys(p.notes).forEach(function (nid) {
+        var n = p.notes[nid];
+        if (!n) return;
+        map[pid + "::" + nid] = {
+          content: String(n.content || ""),
+          updatedAt: Number(n.updatedAt) || 0
+        };
+      });
+    });
+    return map;
+  }
+
+  // FIX #11, #13, #26: Per-entity merge with starter suppression, unknown-field preservation,
+  // and automatic conflict-copy creation when two devices edit the same note concurrently.
+  function mergeVaults(localV, remoteV, opts) {
+    var options = opts || {};
+    var ref = Number(options.nowMs) > 0 ? Number(options.nowMs) : trustedNowMs();
+    var baseNotes = options.baseNotes && typeof options.baseNotes === "object" ? options.baseNotes : null;
+    var loc = normalizeVault(localV, ref);
+
+    if (!remoteV || typeof remoteV !== "object" || Array.isArray(remoteV) || !remoteV.projects) {
+      return { merged: loc, conflicts: [], changedLocal: false, shouldPush: true };
+    }
+
+    var rem = sanitizeRawVault(remoteV, ref);
+    var conflicts = [];
+    var outProjects = {};
+    var allPids = {};
+    Object.keys(loc.projects || {}).forEach(function (k) { allPids[k] = true; });
+    Object.keys(rem.projects || {}).forEach(function (k) { allPids[k] = true; });
+
+    // FIX #11: Determine if either side already has real (non-starter) live projects
+    var hasRealProject = false;
+    Object.keys(allPids).forEach(function (pid) {
+      var lp = loc.projects[pid];
+      var rp = rem.projects[pid];
+      if (lp && !lp.deletedAt && !isUntouchedStarterProject(lp)) hasRealProject = true;
+      if (rp && !rp.deletedAt) {
+        var rpNormCheck = clonePreserveUnknown(rp);
+        if (!isUntouchedStarterProject(rpNormCheck)) hasRealProject = true;
+      }
+    });
+
+    Object.keys(allPids).forEach(function (pid) {
+      var lp = loc.projects[pid];
+      var rp = rem.projects[pid];
+
+      if (hasRealProject) {
+        if (lp && !rp && isUntouchedStarterProject(lp)) return;
+        if (rp && !lp && isUntouchedStarterProject(rp)) return;
+      }
+
+      if (lp && !rp) {
+        outProjects[pid] = lp;
+        return;
+      }
+      if (rp && !lp) {
+        outProjects[pid] = rp;
+        return;
+      }
+
+      var top = pickNewer(lp, rp);
+
+      var mergedSections = {};
+      var sIds = {};
+      Object.keys(lp.sections || {}).forEach(function (k) { sIds[k] = true; });
+      Object.keys(rp.sections || {}).forEach(function (k) { sIds[k] = true; });
+      Object.keys(sIds).forEach(function (sid) {
+        mergedSections[sid] = pickNewer(lp.sections && lp.sections[sid], rp.sections && rp.sections[sid]);
+      });
+
+      var mergedNotes = {};
+      var nIds = {};
+      Object.keys(lp.notes || {}).forEach(function (k) { nIds[k] = true; });
+      Object.keys(rp.notes || {}).forEach(function (k) { nIds[k] = true; });
+
+      Object.keys(nIds).forEach(function (nid) {
+        var ln = lp.notes && lp.notes[nid];
+        var rn = rp.notes && rp.notes[nid];
+        var chosen = pickNewerWithSection(ln, rn);
+        if (ln && rn) {
+          chosen.history = mergeNoteHistories(ln.history, rn.history, ref);
+        }
+
+        // FIX #13: Detect divergent edits to the same note across two devices and preserve loser as Conflict Copy
+        if (ln && rn && !ln.deletedAt && !rn.deletedAt) {
+          var lTxt = String(ln.content || "");
+          var rTxt = String(rn.content || "");
+          if (lTxt.trim() !== "" && rTxt.trim() !== "" && lTxt !== rTxt) {
+            var baseKey = pid + "::" + nid;
+            var isDivergent = false;
+            if (baseNotes) {
+              var bEntry = baseNotes[baseKey];
+              if (bEntry) {
+                isDivergent = lTxt !== bEntry.content && rTxt !== bEntry.content;
+              } else {
+                isDivergent = true;
+              }
+            } else if (options.detectUntrackedNoteConflicts) {
+              isDivergent = true;
+            }
+
+            if (isDivergent) {
+              var rWins = (Number(rn.updatedAt) || 0) > (Number(ln.updatedAt) || 0);
+              var loser = rWins ? ln : rn;
+              var winner = rWins ? rn : ln;
+              pushNoteHistory(chosen, loser.title, loser.content, loser.updatedAt);
+
+              var dupExists = Object.keys(lp.notes || {}).concat(Object.keys(rp.notes || {})).some(function (existingId) {
+                var cand = (lp.notes && lp.notes[existingId]) || (rp.notes && rp.notes[existingId]);
+                return cand && !cand.deletedAt && cand.conflictOf === nid && String(cand.content || "") === String(loser.content || "");
+              });
+
+              if (!dupExists) {
+                var cStamp = Number(loser.updatedAt) || ref;
+                var conflictId = nid + "_conflict_" + cStamp;
+                mergedNotes[conflictId] = {
+                  id: conflictId,
+                  title: String(loser.title || "Note") + " (Conflict Copy)",
+                  content: String(loser.content || ""),
+                  sectionId: chosen.sectionId || winner.sectionId || loser.sectionId || "",
+                  sectionManual: true,
+                  conflictOf: nid,
+                  history: [],
+                  createdAt: cStamp,
+                  updatedAt: nextStamp(Math.max(Number(winner.updatedAt) || 0, ref), ref),
+                  deletedAt: 0
+                };
+                conflicts.push({
+                  projId: pid,
+                  noteId: nid,
+                  conflictNoteId: conflictId,
+                  title: String(winner.title || "Note")
+                });
+              }
+            }
+          }
+        }
+
+        mergedNotes[nid] = chosen;
+      });
+
+      var mergedItems = {};
+      var iIds = {};
+      Object.keys(lp.items || {}).forEach(function (k) { iIds[k] = true; });
+      Object.keys(rp.items || {}).forEach(function (k) { iIds[k] = true; });
+      Object.keys(iIds).forEach(function (iid) {
+        mergedItems[iid] = pickNewerWithSection(lp.items && lp.items[iid], rp.items && rp.items[iid]);
+      });
+
+      var pMerged = mergeUnknownFields(
+        (Number(rp.updatedAt) || 0) > (Number(lp.updatedAt) || 0) ? lp : rp,
+        top
+      );
+      var minCreated = Math.min(lp.createdAt || top.createdAt || 0, rp.createdAt || top.createdAt || 0);
+      pMerged.id = pid;
+      pMerged.name = top.name;
+      pMerged.subtitle = top.subtitle;
+      pMerged.isStarter = Boolean(lp.isStarter && rp.isStarter);
+      pMerged.createdAt = minCreated > 0 ? minCreated : ref;
+      pMerged.updatedAt = Math.max(Number(lp.updatedAt) || 0, Number(rp.updatedAt) || 0);
+      pMerged.deletedAt = Number(top.deletedAt) || 0;
+      pMerged.sections = mergedSections;
+      pMerged.notes = mergedNotes;
+      pMerged.items = mergedItems;
+
+      outProjects[pid] = pMerged;
+    });
+
+    var rootBase = mergeUnknownFields(rem, loc);
+    rootBase.schema = Math.max(CURRENT_SCHEMA, Number(loc.schema) || 1, Number(rem.schema) || 1);
+    rootBase.updatedAt = Math.max(Number(loc.updatedAt) || 0, Number(rem.updatedAt) || 0, ref);
+    rootBase.projects = outProjects;
+
+    var merged = normalizeVault(rootBase, ref);
+    var localChanged = vaultContentFingerprint(merged) !== vaultContentFingerprint(loc);
+    return {
+      merged: merged,
+      conflicts: conflicts,
+      localChanged: localChanged,
+      shouldPush: true
+    };
+  }
+
+  // ---------------- Deterministic Vault Fingerprint & ETag Sync Engine (#14, #17) ----------------
+  function canonicalSortValue(val) {
+    if (val === null || typeof val !== "object") return val;
+    if (Array.isArray(val)) return val.map(canonicalSortValue);
+    var sorted = {};
+    Object.keys(val)
+      .sort()
+      .forEach(function (k) {
+        sorted[k] = canonicalSortValue(val[k]);
+      });
+    return sorted;
+  }
+
+  function vaultContentFingerprint(vaultObj) {
+    if (!vaultObj || typeof vaultObj !== "object") return "";
+    var copy = clonePreserveUnknown(vaultObj);
+    delete copy.updatedAt;
+    return JSON.stringify(canonicalSortValue(copy));
+  }
+
+  // FIX #14 & #17: ETag optimistic-concurrency sync with 304/unchanged skip and automatic 412 retry
+  function runEtagSyncEngine(params) {
+    var maxRetries = Number(params.maxRetries) > 0 ? Number(params.maxRetries) : 3;
+
+    function attemptStep(attempt) {
+      var refNow = Number(params.nowMs) > 0 ? Number(params.nowMs) : trustedNowMs();
+      var localBefore = normalizeVault(params.getLocalVault(), refNow);
+      var localFpBefore = vaultContentFingerprint(localBefore);
+      var localDirty =
+        !params.lastSyncedFingerprint || localFpBefore !== params.lastSyncedFingerprint;
+
+      var getHeaders = { "X-Firebase-ETag": "true" };
+      if (!localDirty && params.lastSyncedEtag && attempt === 0) {
+        getHeaders["If-None-Match"] = params.lastSyncedEtag;
+      }
+
+      return params.httpGet(getHeaders).then(function (getRes) {
+        if (getRes.status === 304) {
+          return {
+            skippedPut: true,
+            localChanged: false,
+            etag: getRes.etag || params.lastSyncedEtag || null,
+            fingerprint: localFpBefore,
+            baseNotes: params.baseNotes || extractNotesBaseMap(localBefore),
+            conflicts: [],
+            attempts: attempt + 1
+          };
+        }
+
+        if (getRes.status < 200 || getRes.status >= 300) {
+          var readErr = new Error("Cloud read HTTP " + getRes.status);
+          readErr.status = getRes.status;
+          throw readErr;
+        }
+
+        var remoteData = getRes.data;
+        var remoteEtag = getRes.etag || null;
+        var mergeNow = Number(params.nowMs) > 0 ? Number(params.nowMs) : trustedNowMs();
+        var latestLocal = normalizeVault(params.getLocalVault(), mergeNow);
+
+        var mergeRes = mergeVaults(latestLocal, remoteData, {
+          nowMs: mergeNow,
+          baseNotes: params.baseNotes || null,
+          detectUntrackedNoteConflicts: Boolean(!params.baseNotes && remoteData && remoteData.projects)
+        });
+        var mergedVault = mergeRes.merged;
+        var mergedFp = vaultContentFingerprint(mergedVault);
+        var didLocalChange = mergedFp !== vaultContentFingerprint(latestLocal);
+
+        params.setLocalVault(mergedVault, {
+          localChanged: didLocalChange,
+          conflicts: mergeRes.conflicts
+        });
+
+        var remoteHasProjects = Boolean(
+          remoteData && typeof remoteData === "object" && remoteData.projects
+        );
+        var remoteFp = remoteHasProjects
+          ? vaultContentFingerprint(normalizeVault(remoteData, mergeNow))
+          : "";
+
+        if (remoteHasProjects && mergedFp === remoteFp) {
+          return {
+            skippedPut: true,
+            localChanged: didLocalChange,
+            etag: remoteEtag || params.lastSyncedEtag || null,
+            fingerprint: mergedFp,
+            baseNotes: extractNotesBaseMap(mergedVault),
+            conflicts: mergeRes.conflicts,
+            attempts: attempt + 1
+          };
+        }
+
+        var putHeaders = { "Content-Type": "application/json" };
+        if (remoteEtag) {
+          putHeaders["if-match"] = remoteEtag;
+        }
+
+        return params.httpPut(mergedVault, putHeaders).then(function (putRes) {
+          if (putRes.status === 412) {
+            if (attempt + 1 < maxRetries) {
+              return attemptStep(attempt + 1);
+            }
+            var conflictErr = new Error("Cloud busy (concurrent save conflict after retries)");
+            conflictErr.status = 412;
+            throw conflictErr;
+          }
+          if (putRes.status < 200 || putRes.status >= 300) {
+            var writeErr = new Error("Cloud write HTTP " + putRes.status);
+            writeErr.status = putRes.status;
+            throw writeErr;
+          }
+          return {
+            skippedPut: false,
+            localChanged: didLocalChange,
+            etag: putRes.etag || null,
+            fingerprint: mergedFp,
+            baseNotes: extractNotesBaseMap(mergedVault),
+            conflicts: mergeRes.conflicts,
+            attempts: attempt + 1
+          };
+        });
+      });
+    }
+
+    return attemptStep(0);
+  }
+
+  // ---------------- 30-Day Trash & Restore (Idea r1) ----------------
+  function getTrashEntries(vaultObj, nowRef, maxAgeDays) {
+    var entries = [];
+    if (!vaultObj || !vaultObj.projects) return entries;
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var days = Number(maxAgeDays) > 0 ? Number(maxAgeDays) : DEFAULT_TRASH_DAYS;
+    var cutoff = ref - days * 86400000;
+
+    Object.keys(vaultObj.projects).forEach(function (pid) {
+      var p = vaultObj.projects[pid];
+      if (!p) return;
+      if (p.deletedAt && p.deletedAt >= cutoff) {
+        entries.push({
+          kind: "project",
+          projId: pid,
+          id: pid,
+          title: String(p.name || "Untitled Project"),
+          location: "Project Page",
+          deletedAt: Number(p.deletedAt)
+        });
+        return;
+      }
+      if (p.deletedAt) return;
+
+      Object.keys(p.sections || {}).forEach(function (sid) {
+        var s = p.sections[sid];
+        if (s && s.deletedAt && s.deletedAt >= cutoff && sid !== "sec_general") {
+          entries.push({
+            kind: "section",
+            projId: pid,
+            id: sid,
+            title: String(s.name || "Section"),
+            location: p.name + " / Section",
+            deletedAt: Number(s.deletedAt)
+          });
+        }
+      });
+
+      Object.keys(p.notes || {}).forEach(function (nid) {
+        var n = p.notes[nid];
+        if (n && n.deletedAt && n.deletedAt >= cutoff) {
+          var sName = (p.sections && p.sections[n.sectionId] && p.sections[n.sectionId].name) || "General";
+          entries.push({
+            kind: "note",
+            projId: pid,
+            id: nid,
+            title: String(n.title || "Note"),
+            location: p.name + " / " + sName,
+            deletedAt: Number(n.deletedAt)
+          });
+        }
+      });
+
+      Object.keys(p.items || {}).forEach(function (iid) {
+        var it = p.items[iid];
+        if (it && it.deletedAt && it.deletedAt >= cutoff) {
+          var sName = (p.sections && p.sections[it.sectionId] && p.sections[it.sectionId].name) || "General";
+          entries.push({
+            kind: "item",
+            projId: pid,
+            id: iid,
+            title: String(it.title || "Item"),
+            location: p.name + " / " + sName + " (" + (BUCKET_LABELS[it.bucket] || "Ideas") + ")",
+            deletedAt: Number(it.deletedAt)
+          });
+        }
+      });
+    });
+
+    entries.sort(function (a, b) {
+      return b.deletedAt - a.deletedAt;
+    });
+    return entries;
+  }
+
+  function restoreTrashEntry(vaultObj, descriptor, nowRef) {
+    if (!vaultObj || !vaultObj.projects || !descriptor) return false;
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var p = vaultObj.projects[descriptor.projId];
+    if (!p) return false;
+    var ts = nextStamp(p.updatedAt, ref);
+
+    if (descriptor.kind === "project") {
+      p.deletedAt = 0;
+      p.updatedAt = ts;
+      ensureFallbackSectionIntegrity(p, ts);
+      return true;
+    }
+    if (descriptor.kind === "section" && p.sections && p.sections[descriptor.id]) {
+      p.sections[descriptor.id].deletedAt = 0;
+      p.sections[descriptor.id].updatedAt = ts;
+      p.updatedAt = ts;
+      return true;
+    }
+    if (descriptor.kind === "note" && p.notes && p.notes[descriptor.id]) {
+      p.notes[descriptor.id].deletedAt = 0;
+      p.notes[descriptor.id].updatedAt = ts;
+      p.updatedAt = ts;
+      ensureFallbackSectionIntegrity(p, ts);
+      return true;
+    }
+    if (descriptor.kind === "item" && p.items && p.items[descriptor.id]) {
+      p.items[descriptor.id].deletedAt = 0;
+      p.items[descriptor.id].updatedAt = ts;
+      p.updatedAt = ts;
+      ensureFallbackSectionIntegrity(p, ts);
+      return true;
+    }
+    return false;
+  }
+
+  // ---------------- Strict Import Validation & Selective Preview (#15, Idea r3) ----------------
+  function validateImportPayload(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { ok: false, error: "Invalid file: expected a ProjectVault JSON object." };
+    }
+    if (raw.encrypted === true) {
+      return { ok: false, error: "This backup is encrypted. Unlock or decrypt it first." };
+    }
+    if (!raw.projects || typeof raw.projects !== "object" || Array.isArray(raw.projects)) {
+      return { ok: false, error: "Invalid ProjectVault file: missing 'projects' map." };
+    }
+    var pKeys = Object.keys(raw.projects);
+    if (pKeys.length === 0) {
+      return { ok: false, error: "Invalid ProjectVault file: contains zero projects." };
+    }
+    var validProjCount = 0;
+    for (var i = 0; i < pKeys.length; i++) {
+      var p = raw.projects[pKeys[i]];
+      if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+      var hasName = typeof p.name === "string" && p.name.trim().length > 0;
+      var hasMaps =
+        (p.notes && typeof p.notes === "object") ||
+        (p.items && typeof p.items === "object");
+      if (hasName || hasMaps) validProjCount++;
+    }
+    if (validProjCount === 0) {
+      return { ok: false, error: "Invalid ProjectVault file: no valid project entries found." };
+    }
+    return { ok: true, error: "" };
+  }
+
+  function buildImportPreview(currentVault, rawIncoming, nowRef) {
+    var check = validateImportPayload(rawIncoming);
+    if (!check.ok) return check;
+
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var cur = normalizeVault(currentVault, ref);
+    var inc = sanitizeRawVault(rawIncoming, ref);
+
+    var entries = [];
+    var summary = {
+      newProjects: 0,
+      updatedProjects: 0,
+      newSections: 0,
+      newNotes: 0,
+      updatedNotes: 0,
+      newItems: 0,
+      updatedItems: 0,
+      unchangedSkipped: 0
+    };
+
+    Object.keys(inc.projects).forEach(function (pid) {
+      var ip = inc.projects[pid];
+      if (!ip || typeof ip !== "object" || ip.deletedAt) return;
+      var cp = cur.projects[pid];
+
+      if (!cp || cp.deletedAt) {
+        summary.newProjects++;
+        var nCount = Object.keys(ip.notes || {}).filter(function (k) { return !ip.notes[k].deletedAt; }).length;
+        var iCount = Object.keys(ip.items || {}).filter(function (k) { return !ip.items[k].deletedAt; }).length;
+        entries.push({
+          key: "proj::" + pid,
+          kind: "project",
+          status: "new",
+          projId: pid,
+          entityId: pid,
+          title: String(ip.name || pid),
+          detail: "New project (" + nCount + " notes, " + iCount + " tasks)"
+        });
+        return;
+      }
+
+      if (
+        (Number(ip.updatedAt) || 0) > (Number(cp.updatedAt) || 0) &&
+        (String(ip.name || "") !== String(cp.name || "") || String(ip.subtitle || "") !== String(cp.subtitle || ""))
+      ) {
+        summary.updatedProjects++;
+        entries.push({
+          key: "projmeta::" + pid,
+          kind: "projmeta",
+          status: "updated",
+          projId: pid,
+          entityId: pid,
+          title: String(ip.name || cp.name),
+          detail: "Project title / subtitle updated"
+        });
+      }
+
+      Object.keys(ip.sections || {}).forEach(function (sid) {
+        var isec = ip.sections[sid];
+        if (!isec || isec.deletedAt) return;
+        var csec = cp.sections && cp.sections[sid];
+        if (!csec || csec.deletedAt) {
+          summary.newSections++;
+          entries.push({
+            key: "sec::" + pid + "::" + sid,
+            kind: "section",
+            status: "new",
+            projId: pid,
+            entityId: sid,
+            title: cp.name + " / Section: " + String(isec.name || sid),
+            detail: "New section"
+          });
+        }
+      });
+
+      Object.keys(ip.notes || {}).forEach(function (nid) {
+        var inote = ip.notes[nid];
+        if (!inote || inote.deletedAt) return;
+        var cnote = cp.notes && cp.notes[nid];
+        if (!cnote || cnote.deletedAt) {
+          summary.newNotes++;
+          entries.push({
+            key: "note::" + pid + "::" + nid,
+            kind: "note",
+            status: "new",
+            projId: pid,
+            entityId: nid,
+            title: cp.name + " / Note: " + String(inote.title || nid),
+            detail: "New note (" + String(inote.content || "").length + " chars)"
+          });
+        } else if (
+          (Number(inote.updatedAt) || 0) > (Number(cnote.updatedAt) || 0) &&
+          (String(inote.content || "") !== String(cnote.content || "") ||
+            String(inote.title || "") !== String(cnote.title || ""))
+        ) {
+          summary.updatedNotes++;
+          entries.push({
+            key: "note::" + pid + "::" + nid,
+            kind: "note",
+            status: "updated",
+            projId: pid,
+            entityId: nid,
+            title: cp.name + " / Note: " + String(inote.title || nid),
+            detail: "Updated note text"
+          });
+        } else {
+          summary.unchangedSkipped++;
+        }
+      });
+
+      Object.keys(ip.items || {}).forEach(function (iid) {
+        var iit = ip.items[iid];
+        if (!iit || iit.deletedAt) return;
+        var cit = cp.items && cp.items[iid];
+        var bLbl = BUCKET_LABELS[iit.bucket] || "Ideas";
+        if (!cit || cit.deletedAt) {
+          summary.newItems++;
+          entries.push({
+            key: "item::" + pid + "::" + iid,
+            kind: "item",
+            status: "new",
+            projId: pid,
+            entityId: iid,
+            title: cp.name + " / " + String(iit.title || iid),
+            detail: "New task in " + bLbl
+          });
+        } else if (
+          (Number(iit.updatedAt) || 0) > (Number(cit.updatedAt) || 0) &&
+          (String(iit.title || "") !== String(cit.title || "") ||
+            String(iit.bucket || "") !== String(cit.bucket || "") ||
+            String(iit.notes || "") !== String(cit.notes || "") ||
+            (iit.sectionId && String(iit.sectionId) !== String(cit.sectionId || "")))
+        ) {
+          summary.updatedItems++;
+          var moveDesc =
+            cit.bucket !== iit.bucket
+              ? (BUCKET_LABELS[cit.bucket] || cit.bucket) + " -> " + bLbl
+              : "Updated in " + bLbl;
+          entries.push({
+            key: "item::" + pid + "::" + iid,
+            kind: "item",
+            status: "updated",
+            projId: pid,
+            entityId: iid,
+            title: cp.name + " / " + String(iit.title || iid),
+            detail: moveDesc
+          });
+        } else {
+          summary.unchangedSkipped++;
+        }
+      });
+    });
+
+    return {
+      ok: true,
+      entries: entries,
+      summary: summary
+    };
+  }
+
+  function applySelectiveImport(currentVault, rawIncoming, selectedKeysMap, opts) {
+    var check = validateImportPayload(rawIncoming);
+    if (!check.ok) throw new Error(check.error);
+
+    var options = opts || {};
+    var ref = Number(options.nowMs) > 0 ? Number(options.nowMs) : trustedNowMs();
+    var sel = selectedKeysMap || {};
+    var inc = sanitizeRawVault(rawIncoming, ref);
+    var cur = normalizeVault(currentVault, ref);
+
+    var filteredProjects = {};
+    Object.keys(inc.projects).forEach(function (pid) {
+      var ip = inc.projects[pid];
+      if (!ip) return;
+
+      if (sel["proj::" + pid]) {
+        filteredProjects[pid] = ip;
+        return;
+      }
+
+      var cp = cur.projects[pid];
+      if (!cp) return;
+
+      var pickedAny = false;
+      var pShell = clonePreserveUnknown(cp);
+      pShell.sections = {};
+      pShell.notes = {};
+      pShell.items = {};
+
+      if (sel["projmeta::" + pid]) {
+        pShell.name = ip.name;
+        pShell.subtitle = ip.subtitle;
+        pShell.updatedAt = ip.updatedAt;
+        pickedAny = true;
+      }
+
+      Object.keys(ip.sections || {}).forEach(function (sid) {
+        if (sel["sec::" + pid + "::" + sid]) {
+          pShell.sections[sid] = ip.sections[sid];
+          pickedAny = true;
+        }
+      });
+
+      Object.keys(ip.notes || {}).forEach(function (nid) {
+        if (sel["note::" + pid + "::" + nid]) {
+          pShell.notes[nid] = ip.notes[nid];
+          if (ip.notes[nid].sectionId && ip.sections && ip.sections[ip.notes[nid].sectionId]) {
+            pShell.sections[ip.notes[nid].sectionId] = ip.sections[ip.notes[nid].sectionId];
+          }
+          pickedAny = true;
+        }
+      });
+
+      Object.keys(ip.items || {}).forEach(function (iid) {
+        if (sel["item::" + pid + "::" + iid]) {
+          pShell.items[iid] = ip.items[iid];
+          if (ip.items[iid].sectionId && ip.sections && ip.sections[ip.items[iid].sectionId]) {
+            pShell.sections[ip.items[iid].sectionId] = ip.sections[ip.items[iid].sectionId];
+          }
+          pickedAny = true;
+        }
+      });
+
+      if (pickedAny) {
+        pShell.updatedAt = Math.max(Number(pShell.updatedAt) || 0, Number(ip.updatedAt) || 0);
+        filteredProjects[pid] = pShell;
+      }
+    });
+
+    if (Object.keys(filteredProjects).length === 0) {
+      return { merged: cur, conflicts: [], importedCount: 0 };
+    }
+
+    var filteredVault = clonePreserveUnknown(inc);
+    filteredVault.projects = filteredProjects;
+    var res = mergeVaults(cur, filteredVault, {
+      nowMs: ref,
+      baseNotes: options.baseNotes || null
+    });
+    return {
+      merged: res.merged,
+      conflicts: res.conflicts,
+      importedCount: Object.keys(sel).filter(function (k) { return Boolean(sel[k]); }).length
+    };
+  }
+
+  // ---------------- Safe Markdown, Checklists & Code Copy (#09, Idea r7) ----------------
+  function formatInlineMarkdown(escapedLine) {
+    var s = escapedLine;
+    // Inline code `...`
+    s = s.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
+    // Safe http/https links [text](https://...)
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_m, lbl, url) {
+      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer" class="md-link">' + lbl + "</a>";
+    });
+    // Bold **...**
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    return s;
+  }
+
+  function renderMarkdownHtml(mdText) {
+    var raw = String(mdText == null ? "" : mdText).replace(/\r\n/g, "\n");
+    if (!raw.trim()) {
+      return {
+        html: '<div class="md-empty" dir="auto">No draft text yet. Switch to Edit to start writing.</div>',
+        codeBlocks: []
+      };
+    }
+
+    var lines = raw.split("\n");
+    var htmlParts = [];
+    var codeBlocks = [];
+    var inFence = false;
+    var fenceLang = "";
+    var fenceLines = [];
+    var inList = false;
+
+    function closeList() {
+      if (inList) {
+        htmlParts.push("</ul>");
+        inList = false;
+      }
+    }
+
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var fenceMatch = line.match(/^\s*```([\w+-]*)\s*$/);
+      if (fenceMatch) {
+        closeList();
+        if (!inFence) {
+          inFence = true;
+          fenceLang = fenceMatch[1] || "code";
+          fenceLines = [];
+        } else {
+          var rawCode = fenceLines.join("\n");
+          var codeIdx = codeBlocks.length;
+          codeBlocks.push(rawCode);
+          htmlParts.push(
+            '<div class="md-code-wrap" dir="ltr">' +
+              '<div class="md-code-head"><span>' +
+              escHtml(fenceLang) +
+              '</span><button type="button" class="btn btn-sm" data-action="copy-md-code" data-code-idx="' +
+              codeIdx +
+              '">Copy</button></div>' +
+              '<pre class="md-pre"><code>' +
+              escHtml(rawCode) +
+              "</code></pre></div>"
+          );
+          inFence = false;
+          fenceLang = "";
+          fenceLines = [];
+        }
+        continue;
+      }
+
+      if (inFence) {
+        fenceLines.push(line);
+        continue;
+      }
+
+      var trimmed = line.trim();
+      if (!trimmed) {
+        closeList();
+        htmlParts.push('<div class="md-spacer"></div>');
+        continue;
+      }
+
+      if (/^[-=]{3,}$/.test(trimmed)) {
+        closeList();
+        htmlParts.push('<hr class="md-hr" />');
+        continue;
+      }
+
+      var hMatch = line.match(/^\s*(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        closeList();
+        var lvl = hMatch[1].length;
+        htmlParts.push(
+          "<h" +
+            lvl +
+            ' class="md-h md-h' +
+            lvl +
+            '" dir="auto">' +
+            formatInlineMarkdown(escHtml(hMatch[2])) +
+            "</h" +
+            lvl +
+            ">"
+        );
+        continue;
+      }
+
+      var chkMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+      if (chkMatch) {
+        closeList();
+        var isChecked = chkMatch[1].toLowerCase() === "x";
+        htmlParts.push(
+          '<label class="md-check-row' +
+            (isChecked ? " is-checked" : "") +
+            '" dir="auto">' +
+            '<input type="checkbox" data-action="toggle-md-check" data-line="' +
+            i +
+            '"' +
+            (isChecked ? " checked" : "") +
+            " />" +
+            "<span>" +
+            formatInlineMarkdown(escHtml(chkMatch[2])) +
+            "</span></label>"
+        );
+        continue;
+      }
+
+      var liMatch = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
+      if (liMatch) {
+        if (!inList) {
+          htmlParts.push('<ul class="md-ul">');
+          inList = true;
+        }
+        htmlParts.push('<li dir="auto">' + formatInlineMarkdown(escHtml(liMatch[1])) + "</li>");
+        continue;
+      }
+
+      closeList();
+      htmlParts.push('<p class="md-p" dir="auto">' + formatInlineMarkdown(escHtml(line)) + "</p>");
+    }
+
+    closeList();
+    if (inFence) {
+      var unclosedCode = fenceLines.join("\n");
+      var uIdx = codeBlocks.length;
+      codeBlocks.push(unclosedCode);
+      htmlParts.push(
+        '<div class="md-code-wrap" dir="ltr">' +
+          '<div class="md-code-head"><span>' +
+          escHtml(fenceLang || "code") +
+          '</span><button type="button" class="btn btn-sm" data-action="copy-md-code" data-code-idx="' +
+          uIdx +
+          '">Copy</button></div>' +
+          '<pre class="md-pre"><code>' +
+          escHtml(unclosedCode) +
+          "</code></pre></div>"
+      );
+    }
+
+    return {
+      html: htmlParts.join(""),
+      codeBlocks: codeBlocks
+    };
+  }
+
+  function toggleMarkdownChecklistLine(mdText, lineIndex) {
+    var raw = String(mdText == null ? "" : mdText);
+    var useCrLf = raw.indexOf("\r\n") >= 0;
+    var lines = raw.replace(/\r\n/g, "\n").split("\n");
+    var idx = Number(lineIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= lines.length) return raw;
+
+    var m = lines[idx].match(/^(\s*[-*]\s+\[)([ xX])(\]\s+.*)$/);
+    if (!m) return raw;
+    var nextChar = m[2].toLowerCase() === "x" ? " " : "x";
+    lines[idx] = m[1] + nextChar + m[3];
+    return lines.join(useCrLf ? "\r\n" : "\n");
+  }
+
+  var api = {
+    PV_APP_VERSION: PV_APP_VERSION,
+    CURRENT_SCHEMA: CURRENT_SCHEMA,
+    MAX_NOTE_HISTORY: MAX_NOTE_HISTORY,
+    BUCKET_ORDER: BUCKET_ORDER,
+    BUCKET_LABELS: BUCKET_LABELS,
+    PRIORITY_ORDER: PRIORITY_ORDER,
+    PRIORITY_LABELS: PRIORITY_LABELS,
+    setServerTimeOffset: setServerTimeOffset,
+    getServerTimeOffset: getServerTimeOffset,
+    trustedNowMs: trustedNowMs,
+    uid: uid,
+    sanitizeTs: sanitizeTs,
+    nextStamp: nextStamp,
+    localDateYmd: localDateYmd,
+    slugify: slugify,
+    escHtml: escHtml,
+    clonePreserveUnknown: clonePreserveUnknown,
+    pushNoteHistory: pushNoteHistory,
+    diffLines: diffLines,
+    getLiveSections: getLiveSections,
+    getLiveProjectsFrom: getLiveProjectsFrom,
+    getLiveNotes: getLiveNotes,
+    getLiveItems: getLiveItems,
+    sortBucketItems: sortBucketItems,
+    isUntouchedStarterProject: isUntouchedStarterProject,
+    ensureFallbackSectionIntegrity: ensureFallbackSectionIntegrity,
+    createStarterProject: createStarterProject,
+    createEmptyVault: createEmptyVault,
+    sanitizeRawVault: sanitizeRawVault,
+    normalizeVault: normalizeVault,
+    pickNewer: pickNewer,
+    pickNewerWithSection: pickNewerWithSection,
+    extractNotesBaseMap: extractNotesBaseMap,
+    vaultContentFingerprint: vaultContentFingerprint,
+    mergeVaults: mergeVaults,
+    runEtagSyncEngine: runEtagSyncEngine,
+    getTrashEntries: getTrashEntries,
+    restoreTrashEntry: restoreTrashEntry,
+    validateImportPayload: validateImportPayload,
+    buildImportPreview: buildImportPreview,
+    applySelectiveImport: applySelectiveImport,
+    renderMarkdownHtml: renderMarkdownHtml,
+    toggleMarkdownChecklistLine: toggleMarkdownChecklistLine
+  };
+
+  var rootObj = typeof window !== "undefined" ? window : globalThis;
+  rootObj.PV_CORE = api;
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
+})();
