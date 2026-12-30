@@ -1,6 +1,7 @@
 // ProjectVault v1.3.0 -- Multi-Project, Section-Based Notes & 4-Bucket Tracker UI Controller
 // Integrates with web/vault-core.js and web/section-presets.js across Web PWA, Windows .exe, and Android .apk.
-// Covers Fixes #4, #6-#25, #27, #28 and Ideas #08, #09, r1-r11.
+// Covers Fixes #4, #6-#25, #27, #28, CSP-safe templates (zero inline style attrs), mobile drawer auto-close,
+// compact board advance buttons, and Ideas #08, #09, r1-r11.
 (function () {
   "use strict";
 
@@ -28,6 +29,13 @@
   var GITHUB_LATEST_API = "https://api.github.com/repos/NOT-HashCloud/project-vault/releases/latest";
   var OAUTH_TTL_MS = 180000; // 3 minutes (#4)
   var AUTO_LOCK_IDLE_BG_MS = 120000; // 2 minutes in background
+
+  var SHORT_ADVANCE_LABELS = {
+    idea: "Ideas \u2192",
+    todo: "To Do \u2192",
+    test: "Test \u2192",
+    done: "Done \u2713"
+  };
 
   var state = {
     vault: null,
@@ -380,7 +388,6 @@
 
   // ---------------- Cross-Platform File Export (#22, #24, #25) ----------------
   function exportFileCrossPlatform(contentStr, filename, mimeType, labelForToast) {
-    // 1. Native Android APK via Capacitor Filesystem + Share (#22)
     if (
       isCapacitorApk() &&
       window.Capacitor.Plugins &&
@@ -396,7 +403,6 @@
           encoding: "utf8"
         })
         .then(function (res) {
-          // Best-effort copy into Documents/ProjectVault as well
           fsPlugin
             .writeFile({
               path: "ProjectVault/" + filename,
@@ -425,7 +431,6 @@
       return;
     }
 
-    // 2. Native Windows .exe via Tauri Save-As dialog (#22)
     var inv = isTauriDesktop() ? getTauriInvoke() : null;
     if (inv) {
       inv("pv_save_export_file", {
@@ -440,14 +445,12 @@
         .catch(function (err) {
           var errTxt = String(err || "");
           if (errTxt.toLowerCase().indexOf("cancel") >= 0) return;
-          // Fallback to browser download if running an older .exe binary
           browserBlobDownload(contentStr, filename, mimeType);
           showToast("Exported " + labelForToast);
         });
       return;
     }
 
-    // 3. Standard Web Browser
     browserBlobDownload(contentStr, filename, mimeType);
     showToast("Exported " + labelForToast);
   }
@@ -738,7 +741,6 @@
     return nonce;
   }
 
-  // FIX #4: Strictly verify that a login was started on this device within 3 minutes and matches state
   function verifyAndConsumeOAuthNonce(incomingState) {
     var cleanState = String(incomingState || "").trim();
     if (!cleanState) return false;
@@ -830,7 +832,6 @@
     });
   }
 
-  // FIX #4 & #12: Show the email and ask before first upload or when switching to a second Google account
   function completeLoginWithAccountGuard(session) {
     if (state.vaultOwner && state.vaultOwner.uid === session.uid) {
       saveAuthSession(session);
@@ -881,7 +882,7 @@
     }
     var cfg = getFirebaseConfig();
     if (!cfg || !state.auth.refreshToken) {
-      var missingErr = new Error("Login expired — sign in again");
+      var missingErr = new Error("Login expired \u2014 sign in again");
       missingErr.authExpired = true;
       return Promise.reject(missingErr);
     }
@@ -927,7 +928,6 @@
 
     var liveNote = proj.notes && proj.notes[prevEditorCtx.noteId];
 
-    // FIX #8: Bound note was deleted remotely while open on screen
     if (!liveNote || liveNote.deletedAt) {
       if (!prevEditorCtx.dirty) {
         state.activeNoteId = null;
@@ -937,7 +937,10 @@
       }
       var recStamp = Core.nextStamp(proj.updatedAt);
       var secId =
-        liveNote && liveNote.sectionId && proj.sections[liveNote.sectionId] && !proj.sections[liveNote.sectionId].deletedAt
+        liveNote &&
+        liveNote.sectionId &&
+        proj.sections[liveNote.sectionId] &&
+        !proj.sections[liveNote.sectionId].deletedAt
           ? liveNote.sectionId
           : getDefaultTargetSectionId(proj);
       var recId = Core.uid("note");
@@ -963,14 +966,12 @@
       };
       renderNoteTabs();
       schedulePersistAndSync(false);
-      showToast("Open note was deleted elsewhere — saved your typing as a new note");
+      showToast("Open note was deleted elsewhere \u2014 saved your typing as a new note");
       return;
     }
 
-    // FIX #7: Bound note received a newer version from another device while focused
     if (liveNote.content !== draftEl.value) {
       if (!prevEditorCtx.dirty) {
-        // Nothing was typed locally -> update editor screen text cleanly
         draftEl.value = liveNote.content;
         state.editorCtx = {
           projId: proj.id,
@@ -981,7 +982,6 @@
         };
         if (state.notePreviewMode) renderDraftPreview();
       } else {
-        // User typed locally AND remote changed -> keep both versions
         var cTs = Core.nextStamp(Math.max(proj.updatedAt || 0, liveNote.updatedAt || 0));
         var conflictId = liveNote.id + "_conflict_" + cTs;
         proj.notes[conflictId] = {
@@ -1009,7 +1009,7 @@
         };
         renderNoteTabs();
         schedulePersistAndSync(false);
-        showToast("Note changed on another device while typing — kept both versions");
+        showToast("Note changed on another device while typing \u2014 kept both versions");
       }
     }
   }
@@ -1173,7 +1173,6 @@
 
           renderAuthUi();
 
-          // FIX #17: Only redraw workspace DOM when remote sync actually changed local data
           if (syncRes.localChanged) {
             var editorFocused = document.activeElement === byId("draft-editor");
             renderSidebar();
@@ -1195,7 +1194,9 @@
               "Kept conflict copy for " + syncRes.conflicts.length + " concurrently edited note(s)"
             );
           } else if (showFeedback) {
-            showToast(syncRes.skippedPut ? "Already up to date with Google Cloud" : "Synced with Google Account");
+            showToast(
+              syncRes.skippedPut ? "Already up to date with Google Cloud" : "Synced with Google Account"
+            );
           }
 
           if (state.syncQueued) {
@@ -1219,7 +1220,6 @@
           return;
         }
 
-        // FIX #18: Distinguish expired auth, permission denied, and genuine offline errors
         var stCode = err && err.status;
         if ((err && err.authExpired) || stCode === 401) {
           state.syncError = { kind: "auth", message: "Login expired \u2014 sign in again" };
@@ -1360,7 +1360,7 @@
     var relayState = String(params.get("state") || "").trim();
 
     if (!relayState) {
-      showToast("Missing security state parameter — start login from inside the app.");
+      showToast("Missing security state parameter \u2014 start login from inside the app.");
       return;
     }
 
@@ -1431,6 +1431,8 @@
     var cfg = getAppLockConfig();
     if (!cfg || !cfg.pinHash) return;
     state.isAppLocked = true;
+    var side = byId("sidebar");
+    if (side) side.classList.remove("open");
     var overlay = byId("lock-overlay");
     var bioBtn = byId("btn-unlock-bio");
     var msgEl = byId("lock-msg");
@@ -1462,11 +1464,9 @@
           byId("lock-overlay").classList.remove("open");
           byId("lock-pin-inp").value = "";
           if (msgEl) msgEl.style.display = "none";
-        } else {
-          if (msgEl) {
-            msgEl.textContent = "Incorrect PIN";
-            msgEl.style.display = "block";
-          }
+        } else if (msgEl) {
+          msgEl.textContent = "Incorrect PIN";
+          msgEl.style.display = "block";
         }
       })
       .catch(function () {
@@ -1554,7 +1554,7 @@
       .catch(function () {
         var msgEl = byId("lock-msg");
         if (msgEl) {
-          msgEl.textContent = "Biometric check cancelled — use PIN";
+          msgEl.textContent = "Biometric check cancelled \u2014 use PIN";
           msgEl.style.display = "block";
         }
       });
@@ -1668,7 +1668,7 @@
             markWatchedFileSeen(sig);
           }
         }
-        if (manualFeedback) showToast("Watch folder checked — no new updates");
+        if (manualFeedback) showToast("Watch folder checked \u2014 no new updates");
       })
       .catch(function (err) {
         if (manualFeedback) showToast("Watch folder check: " + err);
@@ -1771,7 +1771,7 @@
     return 0;
   }
 
-  // ---------------- Rendering ----------------
+  // ---------------- Rendering (100% CSP-safe: zero inline style attributes) ----------------
   function populateSectionSelect(selectEl, proj, selectedSecId) {
     if (!selectEl || !proj) return;
     var secs = Core.getLiveSections(proj);
@@ -1804,7 +1804,6 @@
     badge.textContent = cnt > 0 ? "(" + cnt + ")" : "";
   }
 
-  // FIX #18: Accurate auth & sync error reasons + Sign In Again button
   function renderAuthUi() {
     var dot = byId("sync-dot");
     var lbl = byId("sync-label");
@@ -1831,9 +1830,7 @@
         if (dot) dot.className = "status-dot syncing";
         if (lbl) lbl.textContent = "Syncing with Google...";
       } else if (state.syncError) {
-        if (dot) {
-          dot.className = needsReauth ? "status-dot error" : "status-dot";
-        }
+        if (dot) dot.className = needsReauth ? "status-dot error" : "status-dot";
         if (lbl) lbl.textContent = state.syncError.message;
       } else {
         if (dot) dot.className = "status-dot online";
@@ -2015,7 +2012,7 @@
 
     if (notes.length === 0) {
       wrap.innerHTML =
-        '<span style="font-size:12px;color:var(--ink-muted);">No notes in this section yet (type below or click + Note)</span>';
+        '<span class="muted-hint">No notes in this section yet (type below or click + Note)</span>';
     } else {
       var html = "";
       for (var i = 0; i < notes.length; i++) {
@@ -2200,6 +2197,7 @@
             '">&larr;</button>';
         }
         if (nextBucket) {
+          var advLabel = SHORT_ADVANCE_LABELS[nextBucket] || Core.BUCKET_LABELS[nextBucket];
           html +=
             '<button type="button" class="btn btn-sm btn-accent" title="Advance to ' +
             escHtml(Core.BUCKET_LABELS[nextBucket]) +
@@ -2208,8 +2206,8 @@
             '" data-bucket="' +
             nextBucket +
             '">' +
-            escHtml(Core.BUCKET_LABELS[nextBucket]) +
-            " &rarr;</button>";
+            escHtml(advLabel) +
+            "</button>";
         }
         html += "</div>";
         html += '<div class="move-group">';
@@ -2224,7 +2222,7 @@
           escHtml(item.id) +
           '">Edit</button>';
         html +=
-          '<button type="button" class="btn btn-sm btn-danger" data-action="delete-item" data-item-id="' +
+          '<button type="button" class="btn btn-sm btn-danger" title="Delete" data-action="delete-item" data-item-id="' +
           escHtml(item.id) +
           '">&times;</button>';
         html += "</div></div></div>";
@@ -2300,14 +2298,11 @@
 
     box.style.display = "flex";
     if (hits.length === 0) {
-      box.innerHTML = '<div style="font-size:12px;color:var(--ink-muted);">No matches across your vault.</div>';
+      box.innerHTML = '<div class="muted-hint">No matches across your vault.</div>';
       return;
     }
 
-    var html =
-      '<div style="font-size:11.5px;font-weight:700;color:var(--ink-soft);">Search Results (' +
-      hits.length +
-      ")</div>";
+    var html = '<div class="search-head">Search Results (' + hits.length + ")</div>";
     var maxHits = Math.min(hits.length, 18);
     for (var h = 0; h < maxHits; h++) {
       var hit = hits[h];
@@ -2321,12 +2316,10 @@
         '" data-item-id="' +
         escHtml(hit.itemId || "") +
         '">' +
-        '<div style="font-weight:700;font-size:12.5px;">' +
+        '<div class="search-hit-title">' +
         escHtml(hit.label) +
         "</div>" +
-        (hit.sub
-          ? '<div style="font-size:11.5px;color:var(--ink-soft);">' + escHtml(hit.sub) + "</div>"
-          : "") +
+        (hit.sub ? '<div class="search-hit-sub">' + escHtml(hit.sub) + "</div>" : "") +
         "</div>";
     }
     box.innerHTML = html;
@@ -2345,13 +2338,13 @@
       var e = entries[i];
       html +=
         '<div class="list-row" dir="auto">' +
-        '<div style="min-width:0;flex:1;">' +
-        '<div style="font-weight:650;font-size:12.5px;">[' +
+        '<div class="list-row-main">' +
+        '<div class="list-row-title">[' +
         escHtml(e.kind.toUpperCase()) +
         "] " +
         escHtml(e.title) +
         "</div>" +
-        '<div style="font-size:11px;color:var(--ink-muted);">' +
+        '<div class="list-row-sub">' +
         escHtml(e.location) +
         " \u2022 Deleted " +
         escHtml(formatDateTime(e.deletedAt)) +
@@ -2397,18 +2390,18 @@
       var h = hist[i];
       var isSel = i === state.selectedHistoryIdx;
       html +=
-        '<div class="list-row" style="' +
-        (isSel ? "background:var(--accent-soft);" : "") +
+        '<div class="list-row' +
+        (isSel ? " is-selected" : "") +
         '">' +
-        '<div style="font-size:12px;">' +
-        "<strong>Snapshot #" +
+        '<div class="list-row-main">' +
+        '<div class="list-row-title">Snapshot #' +
         (i + 1) +
-        "</strong> \u2022 " +
+        " \u2022 " +
         escHtml(formatDateTime(h.ts)) +
-        " (" +
-        h.content.length +
-        " chars)" +
         "</div>" +
+        '<div class="list-row-sub">' +
+        h.content.length +
+        " chars</div></div>" +
         '<button type="button" class="btn btn-sm' +
         (isSel ? " btn-accent" : "") +
         '" data-action="select-history-version" data-hist-idx="' +
@@ -2468,18 +2461,18 @@
       var e = pv.entries[i];
       var checked = Boolean(state.pendingImportSelections[e.key]);
       html +=
-        '<label class="list-row" dir="auto" style="cursor:pointer;">' +
-        '<div style="display:flex;align-items:flex-start;gap:8px;min-width:0;flex:1;">' +
-        '<input type="checkbox" data-import-key="' +
+        '<label class="list-row is-clickable" dir="auto">' +
+        '<div class="import-row-left">' +
+        '<input type="checkbox" class="import-chk" data-import-key="' +
         escHtml(e.key) +
         '"' +
         (checked ? " checked" : "") +
-        ' style="margin-top:3px;accent-color:var(--accent);" />' +
-        '<div style="min-width:0;">' +
-        '<div style="font-weight:650;font-size:12.5px;">' +
+        " />" +
+        '<div class="list-row-main">' +
+        '<div class="list-row-title">' +
         escHtml(e.title) +
         "</div>" +
-        '<div style="font-size:11px;color:var(--ink-muted);">' +
+        '<div class="list-row-sub">' +
         escHtml(e.detail) +
         "</div></div></div>" +
         '<span class="meta-badge">' +
@@ -2504,7 +2497,7 @@
     renderTrashBadge();
   }
 
-  // ---------------- Modals & Dirty Text Protection (#19) ----------------
+  // ---------------- Modals & Dirty Text Protection (#19 + Mobile Sidebar Auto-Close) ----------------
   function computeModalFormSnapshot(modalId) {
     if (
       modalId !== "project-modal" &&
@@ -2532,6 +2525,8 @@
   }
 
   function openModal(id, forceCloseExisting) {
+    var side = byId("sidebar");
+    if (side) side.classList.remove("open");
     if (!closeAllModals(Boolean(forceCloseExisting))) return;
     var m = byId(id);
     if (!m) return;
@@ -2582,15 +2577,10 @@
     secs[idx].order = secs[targetIdx].order;
     secs[targetIdx].order = tmpOrd;
 
-    // FIX #21: Bump updatedAt on EVERY section whose numeric order changed so all devices match
     var ts = Core.nextStamp(proj.updatedAt);
     for (var j = 0; j < secs.length; j++) {
       var sObj = secs[j];
-      if (
-        sObj.order !== prevOrders[sObj.id] ||
-        j === idx ||
-        j === targetIdx
-      ) {
+      if (sObj.order !== prevOrders[sObj.id] || j === idx || j === targetIdx) {
         ts = Core.nextStamp(Math.max(ts, sObj.updatedAt || 0));
         sObj.updatedAt = ts;
       }
@@ -2651,7 +2641,6 @@
       state.activeNoteId = null;
       state.lastQuickSectionId = "";
       state.highlightItemId = "";
-      // FIX #20: Clear board filter on project switch
       state.boardFilter = "";
       var bfInp = byId("board-filter-inp");
       if (bfInp) bfInp.value = "";
@@ -2679,7 +2668,6 @@
       return;
     }
 
-    // Markdown Preview, Code Copy & Checklists (#09, Idea r7)
     if (action === "toggle-note-preview") {
       state.notePreviewMode = !state.notePreviewMode;
       renderDraftPreview();
@@ -2704,7 +2692,6 @@
       return;
     }
 
-    // Note History & Diff (Idea r2)
     if (action === "open-note-history" && proj) {
       var hNote = getActiveNote(proj);
       state.selectedHistoryIdx =
@@ -2736,7 +2723,6 @@
       return;
     }
 
-    // 30-Day Trash & Undo (#16, Idea r1)
     if (action === "open-trash") {
       renderTrashModal();
       openModal("trash-modal");
@@ -2768,7 +2754,6 @@
       return;
     }
 
-    // Project CRUD
     if (action === "new-project") {
       byId("proj-modal-title").textContent = "New Project Page";
       byId("proj-edit-id").value = "";
@@ -2830,7 +2815,6 @@
       return;
     }
 
-    // Section CRUD & Reordering
     if (action === "new-section" && proj) {
       byId("sec-modal-title").textContent = "New Section / Tab";
       byId("sec-edit-id").value = "";
@@ -2975,7 +2959,6 @@
       return;
     }
 
-    // Draft Note Tabs
     if (action === "select-note" && proj) {
       state.activeNoteId = btn.getAttribute("data-note-id");
       renderNoteTabs();
@@ -3076,7 +3059,6 @@
       return;
     }
 
-    // 4-Bucket Tracker Items (with Priority, Pin, Due Date & Undo)
     if (action === "quick-add-item" && proj) {
       var qInp = byId("quick-item-inp");
       var title = qInp.value.trim();
@@ -3252,7 +3234,6 @@
       return;
     }
 
-    // FIX #20: Search Jump scrolls & highlights the exact task card
     if (action === "jump-hit") {
       var jPid = btn.getAttribute("data-proj-id");
       var jSid = btn.getAttribute("data-sec-id") || "all";
@@ -3294,7 +3275,6 @@
       return;
     }
 
-    // Account Confirmation Choices (#4, #12)
     if (action === "acct-use-cloud") {
       if (!state.pendingAuthSession) return;
       var sCloud = state.pendingAuthSession;
@@ -3322,7 +3302,6 @@
       return;
     }
 
-    // Selective Import Preview Actions (#15, Idea r3, Idea r4)
     if (action === "import-select-all" && state.pendingImportPreview) {
       state.pendingImportPreview.entries.forEach(function (e) {
         state.pendingImportSelections[e.key] = true;
@@ -3398,7 +3377,6 @@
       return;
     }
 
-    // Security Modal Actions (Idea r10)
     if (action === "open-security") {
       byId("sec-pin-inp").value = "";
       byId("sec-cloud-pass-inp").value = "";
@@ -3496,7 +3474,6 @@
       return;
     }
 
-    // Desktop Automation Settings (r4, r9)
     if (action === "pick-watch-folder") {
       var invPick = getTauriInvoke();
       if (!invPick) return;
@@ -3537,7 +3514,6 @@
       return;
     }
 
-    // Settings, Backups, Handoffs & Auto-Sort
     if (action === "open-settings") {
       var rawCfg = window.localStorage.getItem(LS_CFG_OVERRIDE_KEY) || "";
       byId("cfg-override-inp").value = rawCfg;
@@ -3783,7 +3759,6 @@
     document.addEventListener("click", function (e) {
       var btn = e.target.closest && e.target.closest("[data-action]");
       if (!btn) {
-        // FIX #19: Only close modal if press AND release both happened directly on the backdrop
         if (
           e.target.classList &&
           e.target.classList.contains("modal-backdrop") &&
@@ -3800,7 +3775,6 @@
     document.addEventListener("change", function (e) {
       var t = e.target;
       if (!t) return;
-      // Interactive Markdown checklist toggle (#09, r7)
       if (t.getAttribute("data-action") === "toggle-md-check") {
         var proj = getActiveProject();
         var note = proj ? getActiveNote(proj) : null;
@@ -3815,14 +3789,12 @@
         schedulePersistAndSync(false);
         return;
       }
-      // Selective import checkbox toggle (#15, r3)
       var impKey = t.getAttribute("data-import-key");
       if (impKey) {
         state.pendingImportSelections[impKey] = Boolean(t.checked);
       }
     });
 
-    // FIX #7, #8 & Idea r2: Bound note typing with recovery, conflict preservation & history snapshots
     var draftEl = byId("draft-editor");
     if (draftEl) {
       draftEl.addEventListener("input", function () {
@@ -3835,7 +3807,6 @@
         var existingNote = boundId && proj.notes ? proj.notes[boundId] : null;
         var nStamp = Core.nextStamp(proj.updatedAt);
 
-        // Bound note missing or deleted remotely (#8) -> save into a new/recovered note
         if (!existingNote || existingNote.deletedAt) {
           var targetSec =
             existingNote &&
@@ -3873,12 +3844,11 @@
           renderNoteTabs();
           schedulePersistAndSync(true);
           if (existingNote) {
-            showToast("Note was removed elsewhere — saved your typing as a new note");
+            showToast("Note was removed elsewhere \u2014 saved your typing as a new note");
           }
           return;
         }
 
-        // Newer version arrived in existingNote before user typed (#7)
         if (
           (Number(existingNote.updatedAt) || 0) > state.editorCtx.loadedUpdatedAt &&
           existingNote.content !== state.editorCtx.loadedContent &&
@@ -3905,7 +3875,7 @@
           );
           nStamp = nStamp + 1;
           renderNoteTabs();
-          showToast("Note changed remotely — kept both versions");
+          showToast("Note changed remotely \u2014 kept both versions");
         } else if (
           !state.editorCtx.dirty ||
           Date.now() - state.lastHistorySnapAt > 45000
@@ -4036,7 +4006,6 @@
       });
     }
 
-    // Keyboard Shortcuts (#08, Idea r8)
     document.addEventListener("keydown", function (e) {
       if (state.isAppLocked) return;
 
@@ -4165,7 +4134,6 @@
       }
     });
 
-    // Android OAuth Deep-Link Receiver with Nonce Check (#4)
     if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
       window.Capacitor.Plugins.App.addListener("appUrlOpen", function (ev) {
         if (!ev || !ev.url) return;
@@ -4183,7 +4151,6 @@
       });
     }
 
-    // Android Share-to-ProjectVault Receiver (Idea r11)
     window.addEventListener("pv-android-share", function (ev) {
       var d = (ev && ev.detail) || {};
       openQuickSharedIdea(d.title || "", d.text || "");
@@ -4196,7 +4163,6 @@
       }, 250);
     }
 
-    // Conditional ETag Poll Every 25s (#17: skips PUT & redraw when unchanged)
     setInterval(function () {
       if (
         document.visibilityState === "visible" &&
@@ -4229,7 +4195,6 @@
         state.auth = JSON.parse(savedAuth);
         if (state.auth && state.auth.uid) {
           loadSyncMetaForUid(state.auth.uid);
-          // Backfill owner record for seamlessly upgrading existing v1.2 signed-in device
           if (!state.vaultOwner) {
             saveVaultOwner({ uid: state.auth.uid, email: state.auth.email || "" });
           }

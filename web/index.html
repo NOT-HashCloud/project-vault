@@ -31,21 +31,45 @@
       --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
       --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
     }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
+
     html, body {
-      height: 100%;
+      width: 100%;
+      max-width: 100vw;
+      min-height: 100%;
       background: var(--bg);
       color: var(--ink);
       font-family: var(--font);
       font-size: 13.5px;
       line-height: 1.45;
       -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
     }
+
+    /* Initial hidden states (no inline style attributes — 100% Tauri CSP safe) */
+    #user-email-txt,
+    #btn-reauth,
+    #btn-google-logout,
+    #btn-edit-section,
+    #btn-restore-preimport,
+    #btn-unlock-bio,
+    #desktop-automation-box,
+    #lock-msg,
+    #relay-fallback-wrap,
+    #toast-undo-btn,
+    #sec-manage-row,
+    #import-vault-inp {
+      display: none;
+    }
+
     .app-layout {
       display: grid;
-      grid-template-columns: 264px 1fr;
+      grid-template-columns: 232px minmax(0, 1fr);
       min-height: 100vh;
+      width: 100%;
     }
+
     /* Sidebar */
     .sidebar {
       background: var(--surface);
@@ -55,14 +79,15 @@
       height: 100vh;
       position: sticky;
       top: 0;
-      z-index: 40;
+      z-index: 500;
+      min-width: 0;
     }
     .side-top {
-      padding: 14px 12px 10px;
+      padding: 12px;
       border-bottom: 1px solid var(--line);
       display: flex;
       flex-direction: column;
-      gap: 9px;
+      gap: 8px;
     }
     .brand-row {
       display: flex;
@@ -72,7 +97,7 @@
     }
     .brand-name {
       font-weight: 800;
-      font-size: 14.5px;
+      font-size: 14px;
       letter-spacing: -0.01em;
       display: flex;
       align-items: center;
@@ -131,13 +156,10 @@
       justify-content: space-between;
       gap: 8px;
       font-family: inherit;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
     }
-    .proj-item:hover {
-      background: var(--surface-hi);
-      color: var(--ink);
-    }
+    .proj-item:hover { background: var(--surface-hi); color: var(--ink); }
     .proj-item.active {
       background: var(--accent-soft);
       color: #fff;
@@ -156,30 +178,23 @@
       padding: 1px 5px;
       border-radius: 4px;
       background: rgba(0, 0, 0, 0.35);
+      flex-shrink: 0;
     }
     .proj-item.active .proj-item-cnt { color: #bfdbfe; }
     .side-foot {
-      padding: 10px 12px;
+      padding: 10px;
       border-top: 1px solid var(--line);
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      gap: 6px;
       background: var(--bg);
     }
-    .sync-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      font-size: 11.5px;
-      color: var(--ink-soft);
-    }
+    .sync-row { font-size: 11.5px; color: var(--ink-soft); }
     .foot-tools {
-      display: flex;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 5px;
-      flex-wrap: wrap;
     }
-    .foot-tools .btn { flex: 1; }
     .user-email {
       font-family: var(--mono);
       font-size: 11px;
@@ -199,48 +214,77 @@
       font-family: inherit;
       font-size: 13px;
       outline: none;
+      max-width: 100%;
     }
-    .inp:focus, .sel:focus, .txt:focus {
-      border-color: var(--accent);
-    }
+    .inp:focus, .sel:focus, .txt:focus { border-color: var(--accent); }
     .btn {
       background: var(--surface-hi);
       color: var(--ink);
       border: 1px solid var(--line-hi);
       border-radius: 6px;
-      padding: 6px 10px;
+      padding: 6px 9px;
       font-family: inherit;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 5px;
+      gap: 4px;
       user-select: none;
+      white-space: nowrap;
     }
     .btn:hover { background: #22252d; border-color: #484f5e; }
     .btn:focus-visible, .inp:focus-visible, .sel:focus-visible, .txt:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 1px;
     }
-    .btn-sm { padding: 4px 8px; font-size: 11.5px; }
+    .btn-sm { padding: 4px 7px; font-size: 11px; }
     .btn-accent { background: var(--accent); border-color: var(--accent); color: #fff; }
     .btn-accent:hover { background: #1d4ed8; border-color: #1d4ed8; }
     .btn-warn { background: var(--todo-bg); border-color: rgba(217, 119, 6, 0.5); color: #fcd34d; }
     .btn-danger { color: #fca5a5; border-color: rgba(220, 38, 38, 0.45); background: rgba(220, 38, 38, 0.1); }
     .btn-danger:hover { background: rgba(220, 38, 38, 0.2); }
+    .btn-file { cursor: pointer; }
     .mobile-only { display: none; }
+
+    /* Shared layout helpers (replacing all inline styles) */
+    .flex-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .flex-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .flex-col { display: flex; flex-direction: column; gap: 7px; }
+    .flex-grow { flex: 1; min-width: 140px; }
+    .form-row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .form-row-3 { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; }
+    .pin-check-lbl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      user-select: none;
+    }
+    .pin-check-lbl input { accent-color: var(--accent); }
+    .field-sep { padding-top: 8px; border-top: 1px solid var(--line); }
+    .mono-txt { font-family: var(--mono); font-size: 11.5px; }
+    .soft-copy { font-size: 12.5px; color: var(--ink-soft); line-height: 1.5; }
+    .muted-copy { font-size: 11.5px; color: var(--ink-muted); }
+    .muted-hint { font-size: 12px; color: var(--ink-muted); }
+    .err-copy { font-size: 12px; color: #fca5a5; }
+    .banner-title { font-weight: 700; font-size: 14px; }
+    .watch-copy { font-size: 12.5px; font-weight: 600; }
 
     /* Main Workspace */
     .main-area {
       display: flex;
       flex-direction: column;
       min-width: 0;
-      padding: 16px 20px 44px;
-      gap: 12px;
+      max-width: 100%;
+      padding: 14px 16px 44px;
+      gap: 10px;
     }
-    .relay-banner, .watch-banner {
+    .relay-banner {
       border: 1px solid var(--accent);
       background: var(--accent-soft);
       border-radius: 8px;
@@ -250,49 +294,30 @@
       gap: 8px;
     }
     .watch-banner {
-      border-color: rgba(217, 119, 6, 0.55);
+      border: 1px solid rgba(217, 119, 6, 0.55);
       background: var(--todo-bg);
-      flex-direction: row;
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: none;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
     }
     .page-header {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
       padding-bottom: 10px;
       border-bottom: 1px solid var(--line);
     }
-    .page-title-wrap {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      min-width: 0;
-    }
-    .page-title-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .page-title {
-      font-size: 19px;
-      font-weight: 800;
-      letter-spacing: -0.015em;
-    }
-    .page-meta {
-      font-size: 12px;
-      color: var(--ink-muted);
-      font-family: var(--mono);
-    }
-    .header-controls {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-    }
+    .page-title-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .page-title-row { display: flex; align-items: center; gap: 8px; }
+    .page-title { font-size: 18px; font-weight: 800; letter-spacing: -0.015em; }
+    .page-meta { font-size: 11.5px; color: var(--ink-muted); font-family: var(--mono); word-break: break-word; }
+    .header-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .seg-group {
       display: inline-flex;
       background: var(--surface);
@@ -306,28 +331,26 @@
       color: var(--ink-soft);
       border: none;
       border-radius: 4px;
-      padding: 4px 9px;
+      padding: 4px 8px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       font-family: inherit;
     }
-    .seg-btn.active {
-      background: var(--surface-hi);
-      color: var(--ink);
-    }
+    .seg-btn.active { background: var(--surface-hi); color: var(--ink); }
 
-    /* Method 1: Horizontal In-Page Section Bar */
+    /* Method 1: Section Bar (always wraps cleanly, never overflows horizontally) */
     .section-bar-wrap {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 8px;
-      padding: 7px 10px;
+      padding: 8px 10px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      min-width: 0;
     }
     .section-tabs {
       display: flex;
@@ -342,7 +365,7 @@
       color: var(--ink-soft);
       border: 1px solid var(--line);
       border-radius: 6px;
-      padding: 5px 10px;
+      padding: 5px 9px;
       font-family: inherit;
       font-size: 12px;
       font-weight: 650;
@@ -350,19 +373,10 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      white-space: nowrap;
-      transition: background 0.12s, border-color 0.12s, color 0.12s;
+      max-width: 100%;
     }
-    .sec-tab:hover {
-      background: var(--surface-hi);
-      color: var(--ink);
-      border-color: var(--line-hi);
-    }
-    .sec-tab.active {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
+    .sec-tab:hover { background: var(--surface-hi); color: var(--ink); border-color: var(--line-hi); }
+    .sec-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
     .sec-tab-cnt {
       font-family: var(--mono);
       font-size: 10.5px;
@@ -370,25 +384,19 @@
       border-radius: 99px;
       background: rgba(0, 0, 0, 0.35);
       color: var(--ink-muted);
-    }
-    .sec-tab.active .sec-tab-cnt {
-      background: rgba(255, 255, 255, 0.22);
-      color: #fff;
-    }
-    .section-tools {
-      display: flex;
-      align-items: center;
-      gap: 5px;
       flex-shrink: 0;
     }
+    .sec-tab.active .sec-tab-cnt { background: rgba(255, 255, 255, 0.22); color: #fff; }
+    .section-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; flex-shrink: 0; }
 
-    /* Draft & Notes Section + Markdown Preview */
+    /* Draft & Notes Pane */
     .section-panel {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 8px;
       display: flex;
       flex-direction: column;
+      min-width: 0;
     }
     .panel-bar {
       padding: 8px 12px;
@@ -399,13 +407,8 @@
       justify-content: space-between;
       gap: 8px;
     }
-    .note-bar-left {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      min-width: 0;
-    }
+    .note-bar-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+    .panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
     .scope-pill {
       font-family: var(--mono);
       font-size: 10.5px;
@@ -417,106 +420,73 @@
       padding: 2px 6px;
       white-space: nowrap;
     }
-    .note-tabs {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 4px;
-    }
+    .note-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
     .note-tab {
       background: transparent;
       color: var(--ink-soft);
       border: 1px solid var(--line);
       border-radius: 5px;
-      padding: 4px 9px;
+      padding: 4px 8px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       font-family: inherit;
     }
-    .note-tab:hover {
-      border-color: var(--line-hi);
-      color: var(--ink);
-    }
+    .note-tab:hover { border-color: var(--line-hi); color: var(--ink); }
     .note-tab.active {
       background: var(--accent-soft);
       color: #fff;
       border-color: rgba(37, 99, 235, 0.55);
     }
-    .save-stamp {
-      font-size: 11px;
-      font-family: var(--mono);
-      color: var(--ink-muted);
-    }
+    .save-stamp { font-size: 11px; font-family: var(--mono); color: var(--ink-muted); }
     .draft-area {
       width: 100%;
-      min-height: 205px;
+      min-height: 195px;
       resize: vertical;
       background: var(--input-bg);
       color: var(--ink);
       border: none;
-      border-bottom-left-radius: 8px;
-      border-bottom-right-radius: 8px;
+      border-radius: 0 0 8px 8px;
       padding: 12px 14px;
       font-family: var(--mono);
-      font-size: 13px;
+      font-size: 12.5px;
       line-height: 1.55;
       outline: none;
     }
-    .draft-area.tall { min-height: 62vh; }
+    .draft-area.tall { min-height: 60vh; }
     .md-view {
       display: none;
-      min-height: 205px;
+      min-height: 195px;
       background: var(--input-bg);
       padding: 14px 16px;
-      border-bottom-left-radius: 8px;
-      border-bottom-right-radius: 8px;
+      border-radius: 0 0 8px 8px;
       flex-direction: column;
       gap: 7px;
       font-size: 13.5px;
       line-height: 1.55;
     }
-    .md-view.tall { min-height: 62vh; }
+    .md-view.tall { min-height: 60vh; }
     .md-h { font-weight: 800; color: var(--ink); margin-top: 6px; }
-    .md-h1 { font-size: 17px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
-    .md-h2 { font-size: 15px; }
-    .md-h3, .md-h4 { font-size: 13.5px; color: #bfdbfe; }
+    .md-h1 { font-size: 16.5px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+    .md-h2 { font-size: 14.5px; }
+    .md-h3, .md-h4 { font-size: 13px; color: #bfdbfe; }
     .md-p { color: var(--ink); word-break: break-word; }
     .md-ul { padding-inline-start: 20px; display: flex; flex-direction: column; gap: 3px; }
     .md-spacer { height: 4px; }
     .md-hr { border: none; border-top: 1px solid var(--line); margin: 6px 0; }
     .md-inline-code {
       font-family: var(--mono);
-      font-size: 12px;
+      font-size: 11.5px;
       background: var(--surface-hi);
       border: 1px solid var(--line);
       padding: 1px 5px;
       border-radius: 4px;
     }
     .md-link { color: #60a5fa; text-decoration: underline; }
-    .md-check-row {
-      display: flex;
-      align-items: flex-start;
-      gap: 8px;
-      cursor: pointer;
-      padding: 2px 0;
-    }
-    .md-check-row input[type="checkbox"] {
-      margin-top: 3px;
-      accent-color: var(--accent);
-      cursor: pointer;
-    }
-    .md-check-row.is-checked span {
-      text-decoration: line-through;
-      color: var(--ink-muted);
-    }
-    .md-code-wrap {
-      border: 1px solid var(--line-hi);
-      border-radius: 6px;
-      overflow: hidden;
-      background: #08090c;
-      margin: 4px 0;
-    }
+    .md-check-row { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; padding: 2px 0; }
+    .md-check-row input[type="checkbox"] { margin-top: 3px; accent-color: var(--accent); cursor: pointer; }
+    .md-check-row.is-checked span { text-decoration: line-through; color: var(--ink-muted); }
+    .md-code-wrap { border: 1px solid var(--line-hi); border-radius: 6px; overflow: hidden; background: #08090c; margin: 4px 0; }
     .md-code-head {
       display: flex;
       align-items: center;
@@ -528,17 +498,17 @@
       font-size: 11px;
       color: var(--ink-soft);
     }
-    .md-pre {
-      padding: 10px 12px;
-      overflow-x: auto;
-      font-family: var(--mono);
-      font-size: 12px;
-      line-height: 1.5;
-      color: #e2e8f0;
-    }
+    .md-pre { padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: #e2e8f0; }
     .md-empty { color: var(--ink-muted); font-size: 12.5px; }
 
-    /* 4-Bucket Pipeline Board & Drag-and-Drop */
+    /* Tracker Board Pane (CSS-defined column layout — immune to CSP inline-style stripping) */
+    .board-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+      width: 100%;
+    }
     .quick-bar {
       display: flex;
       flex-wrap: wrap;
@@ -548,12 +518,17 @@
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 8px;
+      width: 100%;
     }
+    .quick-inp { flex: 1 1 200px; min-width: 160px; }
+    .quick-filter-inp { width: 145px; flex: 0 1 155px; }
+
     .buckets-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 10px;
       align-items: start;
+      width: 100%;
     }
     .bucket-col {
       background: var(--surface);
@@ -561,13 +536,11 @@
       border-radius: 8px;
       display: flex;
       flex-direction: column;
-      min-height: 220px;
+      min-height: 200px;
+      min-width: 0;
       transition: border-color 0.12s, background 0.12s;
     }
-    .bucket-col.drag-over {
-      border-color: var(--accent);
-      background: rgba(37, 99, 235, 0.06);
-    }
+    .bucket-col.drag-over { border-color: var(--accent); background: rgba(37, 99, 235, 0.06); }
     .bucket-head {
       padding: 9px 11px;
       border-bottom: 1px solid var(--line);
@@ -577,23 +550,14 @@
       font-weight: 700;
       font-size: 12.5px;
     }
-    .b-tag {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
+    .b-tag { display: inline-flex; align-items: center; gap: 6px; }
     .b-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
     .dot-idea { background: var(--idea); }
     .dot-todo { background: var(--todo); }
     .dot-test { background: var(--test); }
     .dot-done { background: var(--done); }
-    .bucket-body {
-      padding: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-      flex: 1;
-    }
+    .bucket-body { padding: 8px; display: flex; flex-direction: column; gap: 7px; flex: 1; min-width: 0; }
+
     .item-card {
       background: var(--input-bg);
       border: 1px solid var(--line);
@@ -603,6 +567,7 @@
       flex-direction: column;
       gap: 6px;
       cursor: grab;
+      min-width: 0;
       transition: border-color 0.15s, box-shadow 0.2s;
     }
     .item-card:active { cursor: grabbing; }
@@ -610,31 +575,24 @@
     .item-card.dragging { opacity: 0.45; }
     .item-card.drag-target { border-top: 2px solid var(--accent); }
     .item-card.is-pinned { border-color: rgba(37, 99, 235, 0.45); }
-    .item-card.pulse-highlight {
-      border-color: #60a5fa;
-      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.45);
-    }
-    .card-badges {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 4px;
-    }
+    .item-card.pulse-highlight { border-color: #60a5fa; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.45); }
+    .card-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
     .item-sec-badge {
       background: rgba(37, 99, 235, 0.12);
       color: #93c5fd;
       border: 1px solid rgba(37, 99, 235, 0.35);
       border-radius: 4px;
       padding: 1px 6px;
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 650;
       font-family: var(--font);
       cursor: pointer;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
-    .item-sec-badge:hover {
-      background: rgba(37, 99, 235, 0.24);
-      border-color: var(--accent);
-    }
+    .item-sec-badge:hover { background: rgba(37, 99, 235, 0.24); border-color: var(--accent); }
     .meta-badge {
       border-radius: 4px;
       padding: 1px 5px;
@@ -650,15 +608,8 @@
     .prio-crit { color: #fca5a5; border-color: rgba(220, 38, 38, 0.55); background: rgba(220, 38, 38, 0.15); }
     .due-overdue { color: #fca5a5; border-color: rgba(220, 38, 38, 0.55); background: rgba(220, 38, 38, 0.12); }
     .pin-badge { color: #fde047; border-color: rgba(250, 204, 21, 0.4); }
-    .item-title {
-      font-weight: 600;
-      font-size: 13px;
-      word-break: break-word;
-    }
-    .item-card.is-done .item-title {
-      text-decoration: line-through;
-      color: var(--ink-soft);
-    }
+    .item-title { font-weight: 600; font-size: 12.5px; word-break: break-word; }
+    .item-card.is-done .item-title { text-decoration: line-through; color: var(--ink-soft); }
     .item-notes {
       font-size: 11.5px;
       color: var(--ink-soft);
@@ -669,20 +620,16 @@
     }
     .item-foot {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 4px;
       padding-top: 2px;
     }
-    .move-group { display: inline-flex; gap: 4px; }
-    .empty-hint {
-      padding: 18px 8px;
-      text-align: center;
-      color: var(--ink-muted);
-      font-size: 12px;
-    }
+    .move-group { display: inline-flex; align-items: center; gap: 3px; }
+    .empty-hint { padding: 16px 8px; text-align: center; color: var(--ink-muted); font-size: 12px; }
 
-    /* Global Search Overlay Results */
+    /* Global Search Results */
     .search-results-box {
       background: var(--surface);
       border: 1px solid var(--accent);
@@ -692,6 +639,7 @@
       flex-direction: column;
       gap: 6px;
     }
+    .search-head { font-size: 11.5px; font-weight: 700; color: var(--ink-soft); }
     .search-hit {
       padding: 7px 9px;
       background: var(--input-bg);
@@ -703,45 +651,43 @@
       gap: 2px;
     }
     .search-hit:hover { border-color: var(--accent); }
+    .search-hit-title { font-weight: 700; font-size: 12.5px; }
+    .search-hit-sub { font-size: 11.5px; color: var(--ink-soft); }
 
-    /* Modals & Lists */
+    /* Modals (strictly above .sidebar z-index 500) */
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.74);
+      background: rgba(0, 0, 0, 0.8);
       display: none;
       align-items: center;
       justify-content: center;
-      padding: 16px;
-      z-index: 100;
+      padding: 14px;
+      z-index: 1000;
     }
     .modal-backdrop.open { display: flex; }
     .modal-card {
-      background: var(--surface);
-      border: 1px solid var(--line-hi);
+      background: #14161b;
+      border: 1px solid #485060;
       border-radius: 10px;
       width: 100%;
       max-width: 500px;
-      max-height: 90vh;
+      max-height: 88vh;
       overflow-y: auto;
       padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 11px;
+      color: var(--ink);
     }
     .modal-card.wide { max-width: 640px; }
-    .modal-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-weight: 700;
-      font-size: 14.5px;
-    }
-    .field { display: flex; flex-direction: column; gap: 4px; }
+    .modal-card.narrow { max-width: 390px; }
+    .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 700; font-size: 14.5px; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
     .field label { font-size: 11.5px; color: var(--ink-soft); font-weight: 600; }
-    .modal-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 4px; }
+    .modal-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 2px; }
     .scroll-list {
-      max-height: 280px;
+      max-height: 260px;
       overflow-y: auto;
       border: 1px solid var(--line);
       border-radius: 6px;
@@ -749,6 +695,7 @@
       display: flex;
       flex-direction: column;
     }
+    .scroll-list.short { max-height: 150px; }
     .list-row {
       padding: 8px 10px;
       border-bottom: 1px solid var(--line);
@@ -758,8 +705,15 @@
       gap: 8px;
     }
     .list-row:last-child { border-bottom: none; }
+    .list-row.is-selected { background: var(--accent-soft); }
+    .list-row.is-clickable { cursor: pointer; }
+    .list-row-main { min-width: 0; flex: 1; }
+    .list-row-title { font-weight: 650; font-size: 12.5px; word-break: break-word; }
+    .list-row-sub { font-size: 11px; color: var(--ink-muted); }
+    .import-row-left { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; }
+    .import-chk { margin-top: 3px; accent-color: var(--accent); }
     .diff-box {
-      max-height: 240px;
+      max-height: 230px;
       overflow-y: auto;
       border: 1px solid var(--line);
       border-radius: 6px;
@@ -774,6 +728,8 @@
     .diff-add { color: #86efac; background: rgba(22, 163, 74, 0.12); display: block; padding: 0 4px; }
     .diff-del { color: #fca5a5; background: rgba(220, 38, 38, 0.12); display: block; padding: 0 4px; }
     .diff-same { color: var(--ink-soft); display: block; padding: 0 4px; }
+    .diff-del-lbl { color: #fca5a5; }
+    .diff-add-lbl { color: #86efac; }
     .kbd-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -785,18 +741,14 @@
       border-radius: 6px;
       padding: 8px 10px;
     }
-    .kbd-tag {
-      font-family: var(--mono);
-      color: var(--ink);
-      font-weight: 700;
-    }
+    .kbd-tag { font-family: var(--mono); color: var(--ink); font-weight: 700; }
 
-    /* App Lock Screen (Idea r10) */
+    /* App Lock Full-Screen Gate */
     .lock-screen {
       position: fixed;
       inset: 0;
       background: var(--bg);
-      z-index: 500;
+      z-index: 1200;
       display: none;
       align-items: center;
       justify-content: center;
@@ -804,7 +756,7 @@
     }
     .lock-screen.open { display: flex; }
 
-    /* Toast & Undo Bar (#16) */
+    /* Toast & Undo Bar */
     .toast {
       position: fixed;
       bottom: 14px;
@@ -818,14 +770,15 @@
       display: none;
       align-items: center;
       gap: 10px;
-      z-index: 300;
+      z-index: 1500;
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
     }
 
-    @media (max-width: 1024px) {
+    @media (max-width: 1100px) {
       .buckets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
-    @media (max-width: 760px) {
+
+    @media (max-width: 780px) {
       .app-layout { grid-template-columns: 1fr; }
       .mobile-only { display: inline-flex; }
       .sidebar {
@@ -836,39 +789,40 @@
         width: 272px;
         transform: translateX(-100%);
         transition: transform 0.16s ease;
+        z-index: 500;
       }
       .sidebar.open { transform: translateX(0); }
+      .main-area { padding: 10px 10px 44px; }
       .buckets-grid { grid-template-columns: 1fr; }
-      .main-area { padding: 12px 12px 40px; }
       .section-bar-wrap { flex-direction: column; align-items: stretch; }
-      .section-tabs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 3px; }
+      .section-tabs { display: flex; flex-wrap: wrap; gap: 5px; }
       .section-tools { justify-content: flex-end; }
+      .quick-filter-inp { width: 100%; flex: 1 1 100%; }
+      .form-row-2, .form-row-3 { grid-template-columns: 1fr; }
       .kbd-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-  <!-- App Lock Full-Screen Gate (Idea r10) -->
+  <!-- App Lock Full-Screen Gate -->
   <div class="lock-screen" id="lock-overlay">
-    <div class="modal-card" style="max-width:360px;">
-      <div class="modal-head">
-        <span>ProjectVault Locked</span>
-      </div>
-      <div style="font-size:12.5px;color:var(--ink-soft);">Enter your PIN or use device biometrics to unlock your vault.</div>
+    <div class="modal-card narrow">
+      <div class="modal-head"><span>ProjectVault Locked</span></div>
+      <div class="soft-copy">Enter your PIN or use device biometrics to unlock your vault.</div>
       <div class="field">
         <label for="lock-pin-inp">App PIN</label>
         <input type="password" class="inp" id="lock-pin-inp" inputmode="numeric" autocomplete="off" placeholder="Enter PIN..." />
       </div>
-      <div id="lock-msg" style="font-size:12px;color:#fca5a5;display:none;"></div>
+      <div id="lock-msg" class="err-copy"></div>
       <div class="modal-foot">
-        <button type="button" class="btn" id="btn-unlock-bio" data-action="unlock-biometric" style="display:none;">Fingerprint / Biometrics</button>
+        <button type="button" class="btn" id="btn-unlock-bio" data-action="unlock-biometric">Fingerprint / Biometrics</button>
         <button type="button" class="btn btn-accent" data-action="unlock-pin">Unlock</button>
       </div>
     </div>
   </div>
 
   <div class="app-layout">
-    <!-- Left Sidebar: All Projects & Google Account Sync -->
+    <!-- Left Sidebar -->
     <aside class="sidebar" id="sidebar">
       <div class="side-top">
         <div class="brand-row">
@@ -889,51 +843,45 @@
       <nav class="side-projects" id="projects-nav" aria-label="Projects"></nav>
 
       <div class="side-foot">
-        <div class="sync-row">
-          <span id="sync-label">Local Vault (Offline)</span>
-        </div>
+        <div class="sync-row"><span id="sync-label">Local Vault (Offline)</span></div>
         <div class="foot-tools">
           <button type="button" class="btn btn-sm" data-action="open-trash" title="30-Day Trash &amp; Restore">Trash <span id="trash-cnt-badge"></span></button>
           <button type="button" class="btn btn-sm" data-action="open-security" title="PIN / Fingerprint Lock &amp; Cloud Encryption">Lock</button>
-          <button type="button" class="btn btn-sm" data-action="open-settings">Backup / Sync</button>
+          <button type="button" class="btn btn-sm" data-action="open-settings" title="Backups, Handoffs &amp; Cloud Sync">Backup</button>
         </div>
-        <div class="user-email" id="user-email-txt" style="display:none;"></div>
-        <button type="button" class="btn btn-sm btn-warn" id="btn-reauth" data-action="google-login" style="display:none;">Sign In Again</button>
+        <div class="user-email" id="user-email-txt"></div>
+        <button type="button" class="btn btn-sm btn-warn" id="btn-reauth" data-action="google-login">Sign In Again</button>
         <button type="button" class="btn btn-sm btn-accent" id="btn-google-login" data-action="google-login">Sign in with Google</button>
-        <button type="button" class="btn btn-sm" id="btn-google-logout" data-action="google-logout" style="display:none;">Sign Out</button>
+        <button type="button" class="btn btn-sm" id="btn-google-logout" data-action="google-logout">Sign Out</button>
       </div>
     </aside>
 
-    <!-- Right Workspace: Active Project Page -->
+    <!-- Right Workspace -->
     <main class="main-area">
-      <!-- Browser OAuth Handoff Banner (used only when signing in from .exe or .apk) -->
       <div class="relay-banner" id="auth-relay-card">
-        <div style="font-weight:700;font-size:14px;">Link Google Account to ProjectVault App</div>
-        <div style="font-size:12.5px;color:var(--ink-soft);" id="auth-relay-desc">
+        <div class="banner-title">Link Google Account to ProjectVault App</div>
+        <div class="soft-copy" id="auth-relay-desc">
           Sign in with Google below to sync your vault directly back to your desktop or phone app.
         </div>
         <div>
           <button type="button" class="btn btn-accent" data-action="relay-google-login">Continue with Google</button>
         </div>
-        <div id="relay-fallback-wrap" style="display:none;flex-direction:column;gap:4px;">
-          <div style="font-size:11.5px;color:var(--ink-soft);">If automatic return was blocked, copy this one-time state token into Backup / Sync inside the app within 3 minutes:</div>
+        <div id="relay-fallback-wrap" class="flex-col">
+          <div class="muted-copy">If automatic return was blocked, copy this one-time state token into Backup / Sync inside the app within 3 minutes:</div>
           <input type="text" class="inp" id="relay-token-box" readonly />
         </div>
       </div>
 
-      <!-- Desktop Watch-Folder Auto-Import Notification (Idea r4) -->
       <div class="watch-banner" id="watch-folder-banner">
-        <div style="font-size:12.5px;font-weight:600;" id="watch-folder-msg">New JSON update found in watched folder.</div>
-        <div style="display:flex;gap:6px;">
+        <div class="watch-copy" id="watch-folder-msg">New JSON update found in watched folder.</div>
+        <div class="flex-row">
           <button type="button" class="btn btn-sm btn-accent" data-action="preview-watched-file">Preview &amp; Import</button>
           <button type="button" class="btn btn-sm" data-action="dismiss-watched-file">Skip</button>
         </div>
       </div>
 
-      <!-- Global Cross-Project Search Results -->
       <div class="search-results-box" id="global-search-box"></div>
 
-      <!-- Active Project Header -->
       <header class="page-header">
         <div class="page-title-wrap">
           <div class="page-title-row">
@@ -942,35 +890,32 @@
           </div>
           <div class="page-meta" id="proj-meta" dir="auto"></div>
         </div>
-
         <div class="header-controls">
           <div class="seg-group" id="view-tabs">
             <button type="button" class="seg-btn active" data-action="set-view" data-view="split">Full Page</button>
-            <button type="button" class="seg-btn" data-action="set-view" data-view="draft">Draft &amp; Notes</button>
-            <button type="button" class="seg-btn" data-action="set-view" data-view="board">Tracker Board</button>
+            <button type="button" class="seg-btn" data-action="set-view" data-view="draft">Notes</button>
+            <button type="button" class="seg-btn" data-action="set-view" data-view="board">Board</button>
           </div>
           <button type="button" class="btn btn-sm" data-action="edit-project">Edit Page</button>
           <button type="button" class="btn btn-sm btn-danger" id="btn-delete-project" data-action="delete-project">Delete</button>
         </div>
       </header>
 
-      <!-- Method 1: Horizontal In-Page Section Bar -->
       <div class="section-bar-wrap" id="section-bar-wrap">
         <div class="section-tabs" id="section-tabs" role="tablist" aria-label="Project Sections"></div>
         <div class="section-tools">
-          <button type="button" class="btn btn-sm" id="btn-edit-section" data-action="edit-section" style="display:none;">Edit Section</button>
+          <button type="button" class="btn btn-sm" id="btn-edit-section" data-action="edit-section">Edit Section</button>
           <button type="button" class="btn btn-sm btn-accent" data-action="new-section">+ Section</button>
         </div>
       </div>
 
-      <!-- Section 1: Project / Section Draft & Freeform Notes -->
       <section class="section-panel" id="draft-pane">
         <div class="panel-bar">
           <div class="note-bar-left">
             <span class="scope-pill" id="draft-section-hint" dir="auto">All Sections</span>
             <div class="note-tabs" id="note-tabs"></div>
           </div>
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+          <div class="panel-actions">
             <span class="save-stamp" id="draft-save-state">Saved locally</span>
             <button type="button" class="btn btn-sm" id="btn-note-preview" data-action="toggle-note-preview" title="Toggle Markdown &amp; Checklists (Ctrl+E)">Markdown View</button>
             <button type="button" class="btn btn-sm" id="btn-note-history" data-action="open-note-history" title="Last 10 versions &amp; diff">History</button>
@@ -983,10 +928,9 @@
         <div class="md-view" id="draft-preview" dir="auto"></div>
       </section>
 
-      <!-- Section 2: 4-Bucket Tracker (Ideas | To Do / Not Done | To Be Tested | Done) -->
-      <section id="board-pane" style="display:flex;flex-direction:column;gap:10px;">
+      <section class="board-pane" id="board-pane">
         <div class="quick-bar">
-          <input type="text" class="inp" id="quick-item-inp" dir="auto" placeholder="Quick add item..." style="flex:1;min-width:190px;" />
+          <input type="text" class="inp quick-inp" id="quick-item-inp" dir="auto" placeholder="Quick add item..." />
           <select class="sel" id="quick-section-sel" aria-label="Target Section" title="Target Section"></select>
           <select class="sel" id="quick-bucket-sel" aria-label="Target Bucket" title="Target Status Bucket">
             <option value="idea">Ideas</option>
@@ -996,7 +940,7 @@
           </select>
           <button type="button" class="btn btn-accent" data-action="quick-add-item">+ Add</button>
           <button type="button" class="btn" data-action="open-item-modal">+ Details</button>
-          <input type="text" class="inp" id="board-filter-inp" dir="auto" placeholder="Filter board..." style="width:155px;" />
+          <input type="text" class="inp quick-filter-inp" id="board-filter-inp" dir="auto" placeholder="Filter board..." />
         </div>
 
         <div class="buckets-grid">
@@ -1050,7 +994,7 @@
       </div>
       <div class="field">
         <label for="proj-sub-inp">Folder Path / Repo / Short Tag (Optional)</label>
-        <input type="text" class="inp" id="proj-sub-inp" dir="auto" placeholder="e.g. D:\Projects\MyApp or github-org/repo" />
+        <input type="text" class="inp" id="proj-sub-inp" dir="auto" placeholder="e.g. D:\Projects\MyApp or org/repo" />
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-action="close-modals">Cancel</button>
@@ -1071,10 +1015,10 @@
         <label for="sec-name-inp">Section / Tab Name</label>
         <input type="text" class="inp" id="sec-name-inp" dir="auto" placeholder="e.g. Home Tab, Websites Tab, Perf &amp; Clips..." />
       </div>
-      <div class="field" id="sec-manage-row" style="display:none;padding-top:4px;border-top:1px solid var(--line);">
+      <div class="field field-sep" id="sec-manage-row">
         <label>Reorder or Remove This Section</label>
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;">
-          <div style="display:flex;gap:6px;">
+        <div class="flex-between">
+          <div class="flex-row">
             <button type="button" class="btn btn-sm" data-action="move-section-left">&larr; Move Left</button>
             <button type="button" class="btn btn-sm" data-action="move-section-right">Move Right &rarr;</button>
           </div>
@@ -1088,7 +1032,7 @@
     </div>
   </div>
 
-  <!-- Add / Edit Item Modal (with Priority, Pin & Due Date — Idea r6) -->
+  <!-- Add / Edit Item Modal -->
   <div class="modal-backdrop" id="item-modal">
     <div class="modal-card">
       <div class="modal-head">
@@ -1100,7 +1044,7 @@
         <label for="item-title-inp">Title</label>
         <input type="text" class="inp" id="item-title-inp" dir="auto" placeholder="What needs to be built, fixed, or tested?" />
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <div class="form-row-2">
         <div class="field">
           <label for="item-section-sel">Section / Tab</label>
           <select class="sel" id="item-section-sel" dir="auto"></select>
@@ -1115,7 +1059,7 @@
           </select>
         </div>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;">
+      <div class="form-row-3">
         <div class="field">
           <label for="item-priority-sel">Priority</label>
           <select class="sel" id="item-priority-sel">
@@ -1130,8 +1074,8 @@
           <label for="item-due-inp">Due Date (Optional)</label>
           <input type="date" class="inp" id="item-due-inp" />
         </div>
-        <label style="display:inline-flex;align-items:center;gap:6px;padding:7px 8px;cursor:pointer;font-size:12.5px;font-weight:600;">
-          <input type="checkbox" id="item-pin-chk" style="accent-color:var(--accent);" />
+        <label class="pin-check-lbl">
+          <input type="checkbox" id="item-pin-chk" />
           <span>Pin</span>
         </label>
       </div>
@@ -1169,7 +1113,7 @@
     </div>
   </div>
 
-  <!-- Note Version History & Diff Modal (Idea r2) -->
+  <!-- Note Version History & Diff Modal -->
   <div class="modal-backdrop" id="history-modal">
     <div class="modal-card wide">
       <div class="modal-head">
@@ -1178,10 +1122,10 @@
       </div>
       <div class="field">
         <label>Saved Versions (up to last 10 snapshots)</label>
-        <div class="scroll-list" id="history-list" style="max-height:150px;"></div>
+        <div class="scroll-list short" id="history-list"></div>
       </div>
       <div class="field">
-        <label>Comparison vs. Current Note (<span style="color:#fca5a5;">- older snapshot</span> / <span style="color:#86efac;">+ current note</span>)</label>
+        <label>Comparison vs. Current Note (<span class="diff-del-lbl">- older snapshot</span> / <span class="diff-add-lbl">+ current note</span>)</label>
         <div class="diff-box" id="history-diff-view" dir="auto"></div>
       </div>
       <div class="modal-foot">
@@ -1191,14 +1135,14 @@
     </div>
   </div>
 
-  <!-- 30-Day Trash & Restore Modal (Idea r1) -->
+  <!-- 30-Day Trash & Restore Modal -->
   <div class="modal-backdrop" id="trash-modal">
     <div class="modal-card wide">
       <div class="modal-head">
         <span>Trash (Last 30 Days)</span>
         <button type="button" class="btn btn-sm" data-action="close-modals">Close</button>
       </div>
-      <div style="font-size:12px;color:var(--ink-soft);">Deleted projects, sections, notes, and tasks can be restored here for 30 days.</div>
+      <div class="soft-copy">Deleted projects, sections, notes, and tasks can be restored here for 30 days.</div>
       <div class="scroll-list" id="trash-list"></div>
       <div class="modal-foot">
         <button type="button" class="btn" data-action="close-modals">Close</button>
@@ -1206,17 +1150,17 @@
     </div>
   </div>
 
-  <!-- Selective Import Preview Modal (#15, Idea r3) -->
+  <!-- Selective Import Preview Modal -->
   <div class="modal-backdrop" id="import-preview-modal">
     <div class="modal-card wide">
       <div class="modal-head">
         <span>Preview Before Import</span>
         <button type="button" class="btn btn-sm" data-action="close-modals">Close</button>
       </div>
-      <div id="import-summary-box" style="font-size:12.5px;color:var(--ink-soft);"></div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-        <span style="font-size:11.5px;color:var(--ink-muted);">A rollback snapshot of your current vault is saved automatically before merging.</span>
-        <div style="display:flex;gap:5px;">
+      <div id="import-summary-box" class="soft-copy"></div>
+      <div class="flex-between">
+        <span class="muted-copy">A rollback snapshot of your current vault is saved automatically before merging.</span>
+        <div class="flex-row">
           <button type="button" class="btn btn-sm" data-action="import-select-all">Select All</button>
           <button type="button" class="btn btn-sm" data-action="import-select-none">Select None</button>
         </div>
@@ -1229,14 +1173,14 @@
     </div>
   </div>
 
-  <!-- Google Account Link / Second-Account Protection Modal (#4, #12) -->
+  <!-- Google Account Link / Second-Account Protection Modal -->
   <div class="modal-backdrop" id="account-confirm-modal">
     <div class="modal-card">
       <div class="modal-head">
         <span id="acct-confirm-title">Confirm Google Account Sync</span>
       </div>
-      <div id="acct-confirm-desc" style="font-size:12.5px;color:var(--ink-soft);line-height:1.5;"></div>
-      <div style="display:flex;flex-direction:column;gap:7px;padding-top:4px;">
+      <div id="acct-confirm-desc" class="soft-copy"></div>
+      <div class="flex-col">
         <button type="button" class="btn btn-accent" id="btn-acct-cloud-only" data-action="acct-use-cloud">Use Only Cloud Copy for This Account</button>
         <button type="button" class="btn" id="btn-acct-merge" data-action="acct-merge-both">Merge Local Vault With This Account</button>
         <button type="button" class="btn btn-danger" data-action="acct-cancel">Cancel Sign-In</button>
@@ -1244,14 +1188,14 @@
     </div>
   </div>
 
-  <!-- Cloud Encrypted Vault Password Prompt (Idea r10) -->
+  <!-- Cloud Encrypted Vault Password Prompt -->
   <div class="modal-backdrop" id="cloud-pass-modal">
-    <div class="modal-card" style="max-width:400px;">
+    <div class="modal-card narrow">
       <div class="modal-head">
         <span>Unlock Encrypted Cloud Vault</span>
         <button type="button" class="btn btn-sm" data-action="close-modals">Later</button>
       </div>
-      <div style="font-size:12.5px;color:var(--ink-soft);">Your Google cloud copy is protected with an encryption password. Enter it to decrypt and sync on this device.</div>
+      <div class="soft-copy">Your Google cloud copy is protected with an encryption password. Enter it to decrypt and sync on this device.</div>
       <div class="field">
         <label for="cloud-unlock-pass-inp">Cloud Encryption Password</label>
         <input type="password" class="inp" id="cloud-unlock-pass-inp" autocomplete="off" placeholder="Enter cloud password..." />
@@ -1263,7 +1207,7 @@
     </div>
   </div>
 
-  <!-- Security: App Lock PIN / Biometrics & Cloud Encryption Modal (Idea r10) -->
+  <!-- Security: App Lock PIN / Biometrics & Cloud Encryption Modal -->
   <div class="modal-backdrop" id="security-modal">
     <div class="modal-card">
       <div class="modal-head">
@@ -1272,20 +1216,20 @@
       </div>
       <div class="field">
         <label>Local App Lock (PIN &amp; Device Fingerprint / Windows Hello)</label>
-        <div id="sec-pin-status" style="font-size:11.5px;color:var(--ink-muted);">Status: Off</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <input type="password" class="inp" id="sec-pin-inp" inputmode="numeric" autocomplete="off" placeholder="New 4-8 digit PIN" style="flex:1;min-width:140px;" />
+        <div id="sec-pin-status" class="muted-copy">Status: Off</div>
+        <div class="flex-row">
+          <input type="password" class="inp flex-grow" id="sec-pin-inp" inputmode="numeric" autocomplete="off" placeholder="New 4-8 digit PIN" />
           <button type="button" class="btn btn-sm btn-accent" data-action="save-app-pin">Set PIN</button>
           <button type="button" class="btn btn-sm" id="btn-reg-bio" data-action="register-biometric">Enable Biometrics</button>
           <button type="button" class="btn btn-sm" data-action="lock-app-now">Lock Now</button>
           <button type="button" class="btn btn-sm btn-danger" data-action="clear-app-pin">Turn Off</button>
         </div>
       </div>
-      <div class="field" style="padding-top:8px;border-top:1px solid var(--line);">
+      <div class="field field-sep">
         <label>Optional Cloud Encryption Password (AES-256-GCM End-to-End)</label>
-        <div id="sec-cloud-status" style="font-size:11.5px;color:var(--ink-muted);">Status: Standard JSON in your private Firebase UID</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <input type="password" class="inp" id="sec-cloud-pass-inp" autocomplete="off" placeholder="Optional cloud password..." style="flex:1;min-width:150px;" />
+        <div id="sec-cloud-status" class="muted-copy">Status: Standard JSON in your private Firebase UID</div>
+        <div class="flex-row">
+          <input type="password" class="inp flex-grow" id="sec-cloud-pass-inp" autocomplete="off" placeholder="Optional cloud password..." />
           <button type="button" class="btn btn-sm btn-accent" data-action="save-cloud-password">Enable / Update</button>
           <button type="button" class="btn btn-sm btn-danger" data-action="disable-cloud-password">Disable Encryption</button>
         </div>
@@ -1306,53 +1250,52 @@
 
       <div class="field">
         <label>Vault &amp; Single-Project JSON Backups (Works 100% Offline)</label>
-        <div style="display:flex;gap:7px;flex-wrap:wrap;">
+        <div class="flex-row">
           <button type="button" class="btn btn-sm" data-action="export-vault">Export Full Vault (.json)</button>
           <button type="button" class="btn btn-sm btn-accent" data-action="export-project-json">Export This Project (.json)</button>
-          <label class="btn btn-sm" style="cursor:pointer;">
+          <label class="btn btn-sm btn-file">
             Import Vault (.json)
-            <input type="file" id="import-vault-inp" accept=".json" style="display:none;" />
+            <input type="file" id="import-vault-inp" accept=".json" />
           </label>
-          <button type="button" class="btn btn-sm btn-warn" id="btn-restore-preimport" data-action="restore-pre-import" style="display:none;">Undo Last Import</button>
+          <button type="button" class="btn btn-sm btn-warn" id="btn-restore-preimport" data-action="restore-pre-import">Undo Last Import</button>
           <button type="button" class="btn btn-sm" data-action="force-sync">Sync Now</button>
         </div>
       </div>
 
       <div class="field">
         <label>Chat Handoff Exports (.md) &amp; Smart Section Organization</label>
-        <div style="display:flex;gap:7px;flex-wrap:wrap;">
+        <div class="flex-row">
           <button type="button" class="btn btn-sm btn-accent" data-action="export-project-handoff">Export Project Handoff (.md)</button>
           <button type="button" class="btn btn-sm btn-accent" id="btn-export-sec-handoff" data-action="export-section-handoff">Export Active Section Handoff (.md)</button>
           <button type="button" class="btn btn-sm" data-action="rerun-section-split" title="Re-sorts non-manually-pinned items into matching project sections">Auto-Sort Project Sections</button>
         </div>
       </div>
 
-      <!-- Desktop .exe Only: Watch Folder (r4) & Weekly 8-Copy Auto-Backup (r9) -->
-      <div class="field" id="desktop-automation-box" style="display:none;padding-top:6px;border-top:1px solid var(--line);">
+      <div class="field field-sep" id="desktop-automation-box">
         <label>Desktop Automation: Watch Folder &amp; Weekly Private Backup (8 Copies)</label>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <input type="text" class="inp" id="watch-folder-inp" dir="auto" placeholder="Folder to watch for incoming *.json updates..." style="flex:1;min-width:200px;" />
+        <div class="flex-row">
+          <input type="text" class="inp flex-grow" id="watch-folder-inp" dir="auto" placeholder="Folder to watch for incoming *.json updates..." />
           <button type="button" class="btn btn-sm" data-action="pick-watch-folder">Browse</button>
           <button type="button" class="btn btn-sm btn-accent" data-action="save-watch-folder">Save Watch Folder</button>
           <button type="button" class="btn btn-sm" data-action="scan-watch-folder">Check Now</button>
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px;">
-          <span id="weekly-backup-status" style="font-size:11.5px;color:var(--ink-muted);">Weekly private backup: Ready (keeps last 8 copies in AppData)</span>
+        <div class="flex-between">
+          <span id="weekly-backup-status" class="muted-copy">Weekly private backup: Ready (keeps last 8 copies in AppData)</span>
           <button type="button" class="btn btn-sm" data-action="run-weekly-backup-now">Backup Now</button>
         </div>
       </div>
 
       <div class="field">
         <label for="manual-token-inp">Google Login Token Fallback (for .exe / .apk within 3 minutes of starting login)</label>
-        <div style="display:flex;gap:6px;">
-          <input type="text" class="inp" id="manual-token-inp" placeholder="Paste one-time state token here" style="flex:1;" />
+        <div class="flex-row">
+          <input type="text" class="inp flex-grow" id="manual-token-inp" placeholder="Paste one-time state token here" />
           <button type="button" class="btn btn-sm btn-accent" data-action="apply-manual-token">Link Account</button>
         </div>
       </div>
 
       <div class="field">
         <label for="cfg-override-inp">Firebase Config Override (JSON — optional if set in firebase-config.js)</label>
-        <textarea class="txt" id="cfg-override-inp" rows="3" style="font-family:var(--mono);font-size:11.5px;" placeholder='{"apiKey":"...","authDomain":"...","databaseURL":"...","projectId":"...","appId":"..."}'></textarea>
+        <textarea class="txt mono-txt" id="cfg-override-inp" rows="3" placeholder='{"apiKey":"...","authDomain":"...","databaseURL":"...","projectId":"...","appId":"..."}'></textarea>
       </div>
 
       <div class="field">
@@ -1376,7 +1319,7 @@
 
   <div class="toast" id="toast">
     <span id="toast-msg"></span>
-    <button type="button" class="btn btn-sm btn-accent" id="toast-undo-btn" data-action="undo-last-delete" style="display:none;">Undo</button>
+    <button type="button" class="btn btn-sm btn-accent" id="toast-undo-btn" data-action="undo-last-delete">Undo</button>
   </div>
 
   <script src="./firebase-config.js"></script>
