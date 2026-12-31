@@ -467,31 +467,71 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  // FIX #35: Prune tombstones older than 30 days and keep purged stubs completely wiped of private text
   function sanitizeRawVault(raw, nowRef) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.projects || typeof raw.projects !== "object") {
       return raw;
     }
     var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var cutoff = ref - DEFAULT_TRASH_DAYS * 86400000;
     var rootCopy = clonePreserveUnknown(raw);
     var cleanProjects = {};
 
     Object.keys(raw.projects).forEach(function (pid) {
       var p = raw.projects[pid];
       if (!p || typeof p !== "object" || Array.isArray(p)) return;
-      var pCopy = clonePreserveUnknown(p);
+      var pDel = sanitizeTs(p.deletedAt, ref);
+      if (pDel > 0 && pDel < cutoff) return;
+      var pPurged = sanitizeTs(p.purgedAt, ref);
+      if (pPurged > 0) {
+        var pStubTs = Math.max(sanitizeTs(p.updatedAt, ref), pDel, pPurged);
+        if (pStubTs < cutoff) return;
+        cleanProjects[pid] = {
+          id: p.id || pid,
+          name: "",
+          subtitle: "",
+          isStarter: false,
+          createdAt: sanitizeTs(p.createdAt, ref),
+          updatedAt: pStubTs,
+          deletedAt: pDel || pPurged,
+          purgedAt: pPurged,
+          sections: {},
+          notes: {},
+          items: {}
+        };
+        return;
+      }
 
+      var pCopy = clonePreserveUnknown(p);
       var cSections = {};
       if (p.sections && typeof p.sections === "object") {
         Object.keys(p.sections).forEach(function (sid) {
           var s = p.sections[sid];
           if (!s || typeof s !== "object" || Array.isArray(s)) return;
+          var sDel = sanitizeTs(s.deletedAt, ref);
+          if (sDel > 0 && sDel < cutoff) return;
+          var sPurged = sanitizeTs(s.purgedAt, ref);
+          if (sPurged > 0) {
+            var sStubTs = Math.max(sanitizeTs(s.updatedAt, ref), sDel, sPurged);
+            if (sStubTs < cutoff) return;
+            cSections[sid] = {
+              id: s.id || sid,
+              name: "",
+              order: 9999,
+              createdAt: sanitizeTs(s.createdAt, ref),
+              updatedAt: sStubTs,
+              deletedAt: sDel || sPurged,
+              purgedAt: sPurged
+            };
+            return;
+          }
           var sCopy = clonePreserveUnknown(s);
           sCopy.id = s.id || sid;
           sCopy.name = String(s.name || "General");
           sCopy.order = Number.isFinite(Number(s.order)) ? Number(s.order) : 10;
           sCopy.createdAt = sanitizeTs(s.createdAt, ref);
           sCopy.updatedAt = sanitizeTs(s.updatedAt, ref);
-          sCopy.deletedAt = sanitizeTs(s.deletedAt, ref);
+          sCopy.deletedAt = sDel;
           cSections[sid] = sCopy;
         });
       }
@@ -501,6 +541,26 @@
         Object.keys(p.notes).forEach(function (nid) {
           var n = p.notes[nid];
           if (!n || typeof n !== "object" || Array.isArray(n)) return;
+          var nDel = sanitizeTs(n.deletedAt, ref);
+          if (nDel > 0 && nDel < cutoff) return;
+          var nPurged = sanitizeTs(n.purgedAt, ref);
+          if (nPurged > 0) {
+            var nStubTs = Math.max(sanitizeTs(n.updatedAt, ref), nDel, nPurged);
+            if (nStubTs < cutoff) return;
+            cNotes[nid] = {
+              id: n.id || nid,
+              title: "",
+              content: "",
+              sectionId: "",
+              sectionManual: false,
+              history: [],
+              createdAt: sanitizeTs(n.createdAt, ref),
+              updatedAt: nStubTs,
+              deletedAt: nDel || nPurged,
+              purgedAt: nPurged
+            };
+            return;
+          }
           var nCopy = clonePreserveUnknown(n);
           nCopy.id = n.id || nid;
           nCopy.title = n.title;
@@ -510,7 +570,7 @@
           nCopy.history = normalizeHistoryArray(n.history, ref);
           nCopy.createdAt = sanitizeTs(n.createdAt, ref);
           nCopy.updatedAt = sanitizeTs(n.updatedAt, ref);
-          nCopy.deletedAt = sanitizeTs(n.deletedAt, ref);
+          nCopy.deletedAt = nDel;
           cNotes[nid] = nCopy;
         });
       }
@@ -520,6 +580,30 @@
         Object.keys(p.items).forEach(function (iid) {
           var it = p.items[iid];
           if (!it || typeof it !== "object" || Array.isArray(it)) return;
+          var iDel = sanitizeTs(it.deletedAt, ref);
+          if (iDel > 0 && iDel < cutoff) return;
+          var iPurged = sanitizeTs(it.purgedAt, ref);
+          if (iPurged > 0) {
+            var iStubTs = Math.max(sanitizeTs(it.updatedAt, ref), iDel, iPurged);
+            if (iStubTs < cutoff) return;
+            cItems[iid] = {
+              id: it.id || iid,
+              title: "",
+              bucket: "idea",
+              notes: "",
+              sectionId: "",
+              sectionManual: false,
+              priority: "",
+              pinned: false,
+              dueDate: "",
+              order: null,
+              createdAt: sanitizeTs(it.createdAt, ref),
+              updatedAt: iStubTs,
+              deletedAt: iDel || iPurged,
+              purgedAt: iPurged
+            };
+            return;
+          }
           var iCopy = clonePreserveUnknown(it);
           iCopy.id = it.id || iid;
           iCopy.title = it.title;
@@ -533,7 +617,7 @@
           iCopy.order = normalizeOrderVal(it.order);
           iCopy.createdAt = sanitizeTs(it.createdAt, ref);
           iCopy.updatedAt = sanitizeTs(it.updatedAt, ref);
-          iCopy.deletedAt = sanitizeTs(it.deletedAt, ref);
+          iCopy.deletedAt = iDel;
           cItems[iid] = iCopy;
         });
       }
@@ -544,7 +628,7 @@
       pCopy.isStarter = Boolean(p.isStarter);
       pCopy.createdAt = sanitizeTs(p.createdAt, ref);
       pCopy.updatedAt = sanitizeTs(p.updatedAt, ref);
-      pCopy.deletedAt = sanitizeTs(p.deletedAt, ref);
+      pCopy.deletedAt = pDel;
       pCopy.sections = cSections;
       pCopy.notes = cNotes;
       pCopy.items = cItems;
@@ -574,6 +658,10 @@
     Object.keys(v.projects).forEach(function (pid) {
       var p = v.projects[pid];
       if (!p || typeof p !== "object") return;
+      if (p.purgedAt) {
+        out.projects[pid] = clonePreserveUnknown(p);
+        return;
+      }
       var pOut = clonePreserveUnknown(p);
 
       var normSections = {};
@@ -581,6 +669,10 @@
         Object.keys(p.sections).forEach(function (sid) {
           var s = p.sections[sid];
           if (!s || typeof s !== "object") return;
+          if (s.purgedAt) {
+            normSections[sid] = clonePreserveUnknown(s);
+            return;
+          }
           var sOut = clonePreserveUnknown(s);
           sOut.id = s.id || sid;
           sOut.name = String(s.name || "General");
@@ -597,6 +689,10 @@
         Object.keys(p.notes).forEach(function (nid) {
           var n = p.notes[nid];
           if (!n || typeof n !== "object") return;
+          if (n.purgedAt) {
+            normNotes[nid] = clonePreserveUnknown(n);
+            return;
+          }
           var nOut = clonePreserveUnknown(n);
           nOut.id = n.id || nid;
           nOut.title = String(n.title || "Draft");
@@ -634,6 +730,10 @@
         Object.keys(p.items).forEach(function (iid) {
           var it = p.items[iid];
           if (!it || typeof it !== "object") return;
+          if (it.purgedAt) {
+            normItems[iid] = clonePreserveUnknown(it);
+            return;
+          }
           var b = BUCKET_ORDER.indexOf(it.bucket) >= 0 ? it.bucket : "idea";
           var iOut = clonePreserveUnknown(it);
           iOut.id = it.id || iid;
@@ -781,6 +881,223 @@
     if (!cleanIn || !expected || cleanIn.length < 16) return false;
     if (now > exp) return false;
     return cleanIn === expected;
+  }
+
+  // FIX #34 & #46: Block all actions behind App Lock screen except PIN and Biometric unlock
+  var LOCK_ALLOWED_ACTIONS = { "unlock-pin": 1, "unlock-biometric": 1 };
+  function isActionAllowedWhenLocked(isLocked, actionName) {
+    if (!isLocked) return true;
+    return Boolean(LOCK_ALLOWED_ACTIONS[String(actionName || "")]);
+  }
+
+  // FIX #43 & #46: Portable WebCrypto PBKDF2-SHA256 & AES-256-GCM helpers (Browser + Node 20+)
+  function getWebCrypto() {
+    var c = (typeof window !== "undefined" && window.crypto) || (typeof globalThis !== "undefined" && globalThis.crypto) || null;
+    if (!c && typeof require === "function") {
+      try { c = require("crypto").webcrypto; } catch (e) {}
+    }
+    if (!c || !c.subtle) {
+      throw new Error("WebCrypto SubtleCrypto unavailable");
+    }
+    return c;
+  }
+
+  function bytesToB64(bytes) {
+    var u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (typeof window !== "undefined" && typeof window.btoa === "function") {
+      var bin = "";
+      for (var i = 0; i < u8.length; i++) {
+        bin += String.fromCharCode(u8[i]);
+      }
+      return window.btoa(bin);
+    }
+    return Buffer.from(u8).toString("base64");
+  }
+
+  function b64ToBytes(b64) {
+    var clean = String(b64 || "");
+    if (typeof window !== "undefined" && typeof window.atob === "function") {
+      var bin = window.atob(clean);
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+    return new Uint8Array(Buffer.from(clean, "base64"));
+  }
+
+  function derivePbkdf2Bits(secretStr, saltBytes, iterations) {
+    var wc = getWebCrypto();
+    var enc = new TextEncoder();
+    return wc.subtle
+      .importKey("raw", enc.encode(String(secretStr)), { name: "PBKDF2" }, false, ["deriveBits", "deriveKey"])
+      .then(function (baseKey) {
+        return wc.subtle.deriveBits(
+          { name: "PBKDF2", salt: saltBytes, iterations: iterations || 120000, hash: "SHA-256" },
+          baseKey,
+          256
+        );
+      })
+      .then(function (buf) {
+        return new Uint8Array(buf);
+      });
+  }
+
+  function deriveAesGcmKey(passphrase, saltBytes, iterations) {
+    var wc = getWebCrypto();
+    var enc = new TextEncoder();
+    return wc.subtle
+      .importKey("raw", enc.encode(String(passphrase)), { name: "PBKDF2" }, false, ["deriveKey"])
+      .then(function (baseKey) {
+        return wc.subtle.deriveKey(
+          { name: "PBKDF2", salt: saltBytes, iterations: iterations || 150000, hash: "SHA-256" },
+          baseKey,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+      });
+  }
+
+  function encryptVaultPayload(vaultObj, passphrase, iterOverride) {
+    if (!passphrase) return Promise.reject(new Error("Missing cloud encryption password"));
+    var wc = getWebCrypto();
+    var salt = new Uint8Array(16);
+    var iv = new Uint8Array(12);
+    wc.getRandomValues(salt);
+    wc.getRandomValues(iv);
+    var iter = Number(iterOverride) >= 10000 ? Number(iterOverride) : 150000;
+    var plainBytes = new TextEncoder().encode(JSON.stringify(vaultObj));
+    return deriveAesGcmKey(passphrase, salt, iter)
+      .then(function (aesKey) {
+        return wc.subtle.encrypt({ name: "AES-GCM", iv: iv }, aesKey, plainBytes);
+      })
+      .then(function (cipherBuf) {
+        return {
+          schema: CURRENT_SCHEMA,
+          encrypted: true,
+          alg: "AES-256-GCM-PBKDF2-SHA256",
+          iter: iter,
+          salt: bytesToB64(salt),
+          iv: bytesToB64(iv),
+          ct: bytesToB64(new Uint8Array(cipherBuf)),
+          updatedAt: Number(vaultObj && vaultObj.updatedAt) || trustedNowMs()
+        };
+      });
+  }
+
+  function decryptVaultPayload(encObj, passphrase) {
+    if (!encObj || !encObj.encrypted || !encObj.salt || !encObj.iv || !encObj.ct) {
+      return Promise.reject(new Error("Malformed encrypted cloud payload"));
+    }
+    if (!passphrase) {
+      return Promise.reject(new Error("Missing cloud encryption password"));
+    }
+    var wc = getWebCrypto();
+    var salt = b64ToBytes(encObj.salt);
+    var iv = b64ToBytes(encObj.iv);
+    var ct = b64ToBytes(encObj.ct);
+    var iter = Number(encObj.iter) >= 10000 ? Number(encObj.iter) : 150000;
+    return deriveAesGcmKey(passphrase, salt, iter)
+      .then(function (aesKey) {
+        return wc.subtle.decrypt({ name: "AES-GCM", iv: iv }, aesKey, ct);
+      })
+      .then(function (plainBuf) {
+        var jsonStr = new TextDecoder().decode(new Uint8Array(plainBuf));
+        return JSON.parse(jsonStr);
+      });
+  }
+
+  // FIX #7, #8 & #46: Pure focused-editor reconciliation after remote sync
+  function reconcileOpenEditorState(vaultObj, prevEditorSnap, currentEditorText, fallbackSecId, nowRef) {
+    if (!vaultObj || !vaultObj.projects || !prevEditorSnap || !prevEditorSnap.noteId) {
+      return { outcome: "none" };
+    }
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var proj = prevEditorSnap.projId && vaultObj.projects[prevEditorSnap.projId];
+    if (!proj || proj.deletedAt) return { outcome: "none" };
+
+    var curText = String(currentEditorText == null ? "" : currentEditorText);
+    var liveNote = proj.notes && proj.notes[prevEditorSnap.noteId];
+
+    if (!liveNote || liveNote.deletedAt) {
+      if (!prevEditorSnap.dirty) {
+        return { outcome: "note_gone_clean", projId: proj.id };
+      }
+      var recStamp = nextStamp(proj.updatedAt, ref);
+      var liveSecs = getLiveSections(proj);
+      var defaultSec = fallbackSecId || (liveSecs.length > 0 ? liveSecs[0].id : "sec_general");
+      var secId =
+        liveNote &&
+        liveNote.sectionId &&
+        proj.sections &&
+        proj.sections[liveNote.sectionId] &&
+        !proj.sections[liveNote.sectionId].deletedAt
+          ? liveNote.sectionId
+          : defaultSec;
+      var recId = uid("note");
+      var baseTitle = liveNote && liveNote.title ? liveNote.title : "Draft";
+      proj.notes[recId] = {
+        id: recId,
+        title: baseTitle + " (Recovered)",
+        content: curText,
+        sectionId: secId,
+        sectionManual: true,
+        history: [],
+        createdAt: recStamp,
+        updatedAt: recStamp,
+        deletedAt: 0
+      };
+      proj.updatedAt = recStamp;
+      return {
+        outcome: "recovered_deleted",
+        projId: proj.id,
+        noteId: recId,
+        content: curText,
+        updatedAt: recStamp
+      };
+    }
+
+    if (String(liveNote.content || "") !== curText) {
+      if (!prevEditorSnap.dirty) {
+        return {
+          outcome: "update_clean_editor",
+          projId: proj.id,
+          noteId: liveNote.id,
+          content: String(liveNote.content || ""),
+          updatedAt: Number(liveNote.updatedAt) || ref
+        };
+      }
+      var cTs = nextStamp(Math.max(Number(proj.updatedAt) || 0, Number(liveNote.updatedAt) || 0), ref);
+      var conflictId = liveNote.id + "_conflict_" + cTs;
+      proj.notes[conflictId] = {
+        id: conflictId,
+        title: String(liveNote.title || "Draft") + " (Cloud Version)",
+        content: String(liveNote.content || ""),
+        sectionId: liveNote.sectionId || fallbackSecId || "sec_general",
+        sectionManual: true,
+        conflictOf: liveNote.id,
+        history: [],
+        createdAt: cTs,
+        updatedAt: cTs,
+        deletedAt: 0
+      };
+      pushNoteHistory(liveNote, liveNote.title, liveNote.content, liveNote.updatedAt);
+      liveNote.content = curText;
+      liveNote.updatedAt = cTs + 1;
+      proj.updatedAt = cTs + 1;
+      return {
+        outcome: "kept_both_versions",
+        projId: proj.id,
+        noteId: liveNote.id,
+        conflictNoteId: conflictId,
+        content: curText,
+        updatedAt: cTs + 1
+      };
+    }
+
+    return { outcome: "unchanged", projId: proj.id, noteId: liveNote.id };
   }
 
   // FIX #12 & #32: Pure account-link & account-switch safety policy
@@ -1043,16 +1360,17 @@
   // FIX #14 & #17: ETag optimistic-concurrency sync with 304/unchanged skip and automatic 412 retry
   function runEtagSyncEngine(params) {
     var maxRetries = Number(params.maxRetries) > 0 ? Number(params.maxRetries) : 3;
+    var forcePut = Boolean(params.forcePut);
 
     function attemptStep(attempt) {
       var refNow = Number(params.nowMs) > 0 ? Number(params.nowMs) : trustedNowMs();
       var localBefore = normalizeVault(params.getLocalVault(), refNow);
       var localFpBefore = vaultContentFingerprint(localBefore);
       var localDirty =
-        !params.lastSyncedFingerprint || localFpBefore !== params.lastSyncedFingerprint;
+        forcePut || !params.lastSyncedFingerprint || localFpBefore !== params.lastSyncedFingerprint;
 
       var getHeaders = { "X-Firebase-ETag": "true" };
-      if (!localDirty && params.lastSyncedEtag && attempt === 0) {
+      if (!forcePut && !localDirty && params.lastSyncedEtag && attempt === 0) {
         getHeaders["If-None-Match"] = params.lastSyncedEtag;
       }
 
@@ -1101,7 +1419,7 @@
           ? vaultContentFingerprint(normalizeVault(remoteData, mergeNow))
           : "";
 
-        if (remoteHasProjects && mergedFp === remoteFp) {
+        if (!forcePut && remoteHasProjects && mergedFp === remoteFp) {
           return {
             skippedPut: true,
             localChanged: didLocalChange,
@@ -1148,7 +1466,7 @@
     return attemptStep(0);
   }
 
-  // ---------------- 30-Day Trash & Restore (Idea r1) ----------------
+  // ---------------- 30-Day Trash, Restore & Permanent Purge (Idea r1, Fix #35) ----------------
   function getTrashEntries(vaultObj, nowRef, maxAgeDays) {
     var entries = [];
     if (!vaultObj || !vaultObj.projects) return entries;
@@ -1158,7 +1476,7 @@
 
     Object.keys(vaultObj.projects).forEach(function (pid) {
       var p = vaultObj.projects[pid];
-      if (!p) return;
+      if (!p || p.purgedAt) return;
       if (p.deletedAt && p.deletedAt >= cutoff) {
         entries.push({
           kind: "project",
@@ -1174,7 +1492,7 @@
 
       Object.keys(p.sections || {}).forEach(function (sid) {
         var s = p.sections[sid];
-        if (s && s.deletedAt && s.deletedAt >= cutoff && sid !== "sec_general") {
+        if (s && !s.purgedAt && s.deletedAt && s.deletedAt >= cutoff && sid !== "sec_general") {
           entries.push({
             kind: "section",
             projId: pid,
@@ -1188,7 +1506,7 @@
 
       Object.keys(p.notes || {}).forEach(function (nid) {
         var n = p.notes[nid];
-        if (n && n.deletedAt && n.deletedAt >= cutoff) {
+        if (n && !n.purgedAt && n.deletedAt && n.deletedAt >= cutoff) {
           var sName = (p.sections && p.sections[n.sectionId] && p.sections[n.sectionId].name) || "General";
           entries.push({
             kind: "note",
@@ -1203,7 +1521,7 @@
 
       Object.keys(p.items || {}).forEach(function (iid) {
         var it = p.items[iid];
-        if (it && it.deletedAt && it.deletedAt >= cutoff) {
+        if (it && !it.purgedAt && it.deletedAt && it.deletedAt >= cutoff) {
           var sName = (p.sections && p.sections[it.sectionId] && p.sections[it.sectionId].name) || "General";
           entries.push({
             kind: "item",
@@ -1227,7 +1545,7 @@
     if (!vaultObj || !vaultObj.projects || !descriptor) return false;
     var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
     var p = vaultObj.projects[descriptor.projId];
-    if (!p) return false;
+    if (!p || p.purgedAt) return false;
     var ts = nextStamp(p.updatedAt, ref);
 
     if (descriptor.kind === "project") {
@@ -1236,20 +1554,20 @@
       ensureFallbackSectionIntegrity(p, ts);
       return true;
     }
-    if (descriptor.kind === "section" && p.sections && p.sections[descriptor.id]) {
+    if (descriptor.kind === "section" && p.sections && p.sections[descriptor.id] && !p.sections[descriptor.id].purgedAt) {
       p.sections[descriptor.id].deletedAt = 0;
       p.sections[descriptor.id].updatedAt = ts;
       p.updatedAt = ts;
       return true;
     }
-    if (descriptor.kind === "note" && p.notes && p.notes[descriptor.id]) {
+    if (descriptor.kind === "note" && p.notes && p.notes[descriptor.id] && !p.notes[descriptor.id].purgedAt) {
       p.notes[descriptor.id].deletedAt = 0;
       p.notes[descriptor.id].updatedAt = ts;
       p.updatedAt = ts;
       ensureFallbackSectionIntegrity(p, ts);
       return true;
     }
-    if (descriptor.kind === "item" && p.items && p.items[descriptor.id]) {
+    if (descriptor.kind === "item" && p.items && p.items[descriptor.id] && !p.items[descriptor.id].purgedAt) {
       p.items[descriptor.id].deletedAt = 0;
       p.items[descriptor.id].updatedAt = ts;
       p.updatedAt = ts;
@@ -1257,6 +1575,102 @@
       return true;
     }
     return false;
+  }
+
+  function purgeTrashEntry(vaultObj, descriptor, nowRef) {
+    if (!vaultObj || !vaultObj.projects || !descriptor) return false;
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var p = vaultObj.projects[descriptor.projId];
+    if (!p) return false;
+    var ts = nextStamp(Math.max(Number(vaultObj.updatedAt) || 0, Number(p.updatedAt) || 0), ref);
+
+    if (descriptor.kind === "project") {
+      ts = nextStamp(Math.max(ts, Number(p.deletedAt) || 0), ref);
+      vaultObj.projects[descriptor.projId] = {
+        id: p.id || descriptor.projId,
+        name: "",
+        subtitle: "",
+        isStarter: false,
+        createdAt: Number(p.createdAt) || 0,
+        updatedAt: ts,
+        deletedAt: ts,
+        purgedAt: ts,
+        sections: {},
+        notes: {},
+        items: {}
+      };
+      vaultObj.updatedAt = ts;
+      return true;
+    }
+    if (descriptor.kind === "section" && p.sections && p.sections[descriptor.id]) {
+      var sec = p.sections[descriptor.id];
+      ts = nextStamp(Math.max(ts, Number(sec.updatedAt) || 0, Number(sec.deletedAt) || 0), ref);
+      p.sections[descriptor.id] = {
+        id: sec.id || descriptor.id,
+        name: "",
+        order: 9999,
+        createdAt: Number(sec.createdAt) || 0,
+        updatedAt: ts,
+        deletedAt: ts,
+        purgedAt: ts
+      };
+      p.updatedAt = ts;
+      vaultObj.updatedAt = ts;
+      return true;
+    }
+    if (descriptor.kind === "note" && p.notes && p.notes[descriptor.id]) {
+      var nt = p.notes[descriptor.id];
+      ts = nextStamp(Math.max(ts, Number(nt.updatedAt) || 0, Number(nt.deletedAt) || 0), ref);
+      p.notes[descriptor.id] = {
+        id: nt.id || descriptor.id,
+        title: "",
+        content: "",
+        sectionId: "",
+        sectionManual: false,
+        history: [],
+        createdAt: Number(nt.createdAt) || 0,
+        updatedAt: ts,
+        deletedAt: ts,
+        purgedAt: ts
+      };
+      p.updatedAt = ts;
+      vaultObj.updatedAt = ts;
+      return true;
+    }
+    if (descriptor.kind === "item" && p.items && p.items[descriptor.id]) {
+      var it = p.items[descriptor.id];
+      ts = nextStamp(Math.max(ts, Number(it.updatedAt) || 0, Number(it.deletedAt) || 0), ref);
+      p.items[descriptor.id] = {
+        id: it.id || descriptor.id,
+        title: "",
+        bucket: "idea",
+        notes: "",
+        sectionId: "",
+        sectionManual: false,
+        priority: "",
+        pinned: false,
+        dueDate: "",
+        order: null,
+        createdAt: Number(it.createdAt) || 0,
+        updatedAt: ts,
+        deletedAt: ts,
+        purgedAt: ts
+      };
+      p.updatedAt = ts;
+      vaultObj.updatedAt = ts;
+      return true;
+    }
+    return false;
+  }
+
+  function emptyTrash(vaultObj, nowRef) {
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var list = getTrashEntries(vaultObj, ref);
+    var count = 0;
+    for (var i = 0; i < list.length; i++) {
+      if (purgeTrashEntry(vaultObj, list[i], ref + i)) count++;
+    }
+    return count;
   }
 
   // ---------------- Strict Import Validation & Selective Preview (#15, Idea r3) ----------------
@@ -2317,6 +2731,13 @@
     pickNewerWithSection: pickNewerWithSection,
     hashNoteText: hashNoteText,
     validateOAuthStateNonce: validateOAuthStateNonce,
+    isActionAllowedWhenLocked: isActionAllowedWhenLocked,
+    bytesToB64: bytesToB64,
+    b64ToBytes: b64ToBytes,
+    derivePbkdf2Bits: derivePbkdf2Bits,
+    encryptVaultPayload: encryptVaultPayload,
+    decryptVaultPayload: decryptVaultPayload,
+    reconcileOpenEditorState: reconcileOpenEditorState,
     evaluateAccountSwitchMode: evaluateAccountSwitchMode,
     buildPreImportRollbackVault: buildPreImportRollbackVault,
     extractNotesBaseMap: extractNotesBaseMap,
@@ -2325,6 +2746,8 @@
     runEtagSyncEngine: runEtagSyncEngine,
     getTrashEntries: getTrashEntries,
     restoreTrashEntry: restoreTrashEntry,
+    purgeTrashEntry: purgeTrashEntry,
+    emptyTrash: emptyTrash,
     validateImportPayload: validateImportPayload,
     buildImportPreview: buildImportPreview,
     applySelectiveImport: applySelectiveImport,

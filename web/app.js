@@ -91,11 +91,17 @@
     pendingAccountDecision: null,
     dragItemId: "",
 
-    // Security: App Lock & Cloud Encryption (r10)
+    // Security: App Lock & Cloud Encryption (r10, #34, #43)
     isAppLocked: false,
+    deferredBootPending: false,
     bgHiddenAt: 0,
     cloudEncryptionEnabled: false,
     cloudPassphrase: "",
+    previousCloudPassphrase: "",
+    pendingCloudDisable: false,
+    pendingDisableAfterUnlock: false,
+    forceCloudFormatPut: false,
+    lastEncryptedCloudSample: null,
 
     // Desktop Automation (r4, r9)
     watchFolderPath: "",
@@ -166,7 +172,7 @@
     );
   }
 
-  // ---------------- WebCrypto Helpers (#4, Idea r10) ----------------
+  // ---------------- WebCrypto Helpers (#4, #43, Idea r10) ----------------
   function randomHex(byteLen) {
     var arr = new Uint8Array(byteLen || 16);
     window.crypto.getRandomValues(arr);
@@ -179,107 +185,23 @@
   }
 
   function bytesToB64(bytes) {
-    var bin = "";
-    for (var i = 0; i < bytes.length; i++) {
-      bin += String.fromCharCode(bytes[i]);
-    }
-    return window.btoa(bin);
+    return Core.bytesToB64(bytes);
   }
 
   function b64ToBytes(b64) {
-    var bin = window.atob(String(b64 || ""));
-    var out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return out;
+    return Core.b64ToBytes(b64);
   }
 
   function derivePbkdf2Bits(secretStr, saltBytes, iterations) {
-    var enc = new TextEncoder();
-    return window.crypto.subtle
-      .importKey("raw", enc.encode(String(secretStr)), { name: "PBKDF2" }, false, [
-        "deriveBits",
-        "deriveKey"
-      ])
-      .then(function (baseKey) {
-        return window.crypto.subtle.deriveBits(
-          {
-            name: "PBKDF2",
-            salt: saltBytes,
-            iterations: iterations,
-            hash: "SHA-256"
-          },
-          baseKey,
-          256
-        );
-      })
-      .then(function (buf) {
-        return new Uint8Array(buf);
-      });
-  }
-
-  function deriveAesGcmKey(passphrase, saltBytes, iterations) {
-    var enc = new TextEncoder();
-    return window.crypto.subtle
-      .importKey("raw", enc.encode(String(passphrase)), { name: "PBKDF2" }, false, ["deriveKey"])
-      .then(function (baseKey) {
-        return window.crypto.subtle.deriveKey(
-          {
-            name: "PBKDF2",
-            salt: saltBytes,
-            iterations: iterations,
-            hash: "SHA-256"
-          },
-          baseKey,
-          { name: "AES-GCM", length: 256 },
-          false,
-          ["encrypt", "decrypt"]
-        );
-      });
+    return Core.derivePbkdf2Bits(secretStr, saltBytes, iterations);
   }
 
   function encryptVaultPayload(vaultObj, passphrase) {
-    var salt = new Uint8Array(16);
-    var iv = new Uint8Array(12);
-    window.crypto.getRandomValues(salt);
-    window.crypto.getRandomValues(iv);
-    var iter = 150000;
-    var plainBytes = new TextEncoder().encode(JSON.stringify(vaultObj));
-    return deriveAesGcmKey(passphrase, salt, iter)
-      .then(function (aesKey) {
-        return window.crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, aesKey, plainBytes);
-      })
-      .then(function (cipherBuf) {
-        return {
-          schema: Core.CURRENT_SCHEMA,
-          encrypted: true,
-          alg: "AES-256-GCM-PBKDF2-SHA256",
-          iter: iter,
-          salt: bytesToB64(salt),
-          iv: bytesToB64(iv),
-          ct: bytesToB64(new Uint8Array(cipherBuf)),
-          updatedAt: Number(vaultObj.updatedAt) || nowMs()
-        };
-      });
+    return Core.encryptVaultPayload(vaultObj, passphrase);
   }
 
   function decryptVaultPayload(encObj, passphrase) {
-    if (!encObj || !encObj.encrypted || !encObj.salt || !encObj.iv || !encObj.ct) {
-      return Promise.reject(new Error("Malformed encrypted cloud payload"));
-    }
-    var salt = b64ToBytes(encObj.salt);
-    var iv = b64ToBytes(encObj.iv);
-    var ct = b64ToBytes(encObj.ct);
-    var iter = Number(encObj.iter) > 10000 ? Number(encObj.iter) : 150000;
-    return deriveAesGcmKey(passphrase, salt, iter)
-      .then(function (aesKey) {
-        return window.crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, aesKey, ct);
-      })
-      .then(function (plainBuf) {
-        var jsonStr = new TextDecoder().decode(new Uint8Array(plainBuf));
-        return JSON.parse(jsonStr);
-      });
+    return Core.decryptVaultPayload(encObj, passphrase);
   }
 
   // ---------------- IndexedDB + Storage Error Warning (#25) ----------------
@@ -975,42 +897,27 @@
       getActiveProject();
     if (!proj || proj.deletedAt) return;
 
-    var liveNote = proj.notes && proj.notes[prevEditorCtx.noteId];
+    var res = Core.reconcileOpenEditorState(
+      state.vault,
+      prevEditorCtx,
+      draftEl.value,
+      getDefaultTargetSectionId(proj),
+      nowMs()
+    );
 
-    if (!liveNote || liveNote.deletedAt) {
-      if (!prevEditorCtx.dirty) {
-        state.activeNoteId = null;
-        renderNoteTabs();
-        renderDraftEditor();
-        return;
-      }
-      var recStamp = Core.nextStamp(proj.updatedAt);
-      var secId =
-        liveNote &&
-        liveNote.sectionId &&
-        proj.sections[liveNote.sectionId] &&
-        !proj.sections[liveNote.sectionId].deletedAt
-          ? liveNote.sectionId
-          : getDefaultTargetSectionId(proj);
-      var recId = Core.uid("note");
-      proj.notes[recId] = {
-        id: recId,
-        title: (liveNote ? liveNote.title : "Draft") + " (Recovered)",
-        content: draftEl.value,
-        sectionId: secId,
-        sectionManual: true,
-        history: [],
-        createdAt: recStamp,
-        updatedAt: recStamp,
-        deletedAt: 0
-      };
-      proj.updatedAt = recStamp;
-      state.activeNoteId = recId;
+    if (res.outcome === "note_gone_clean") {
+      state.activeNoteId = null;
+      renderNoteTabs();
+      renderDraftEditor();
+      return;
+    }
+    if (res.outcome === "recovered_deleted") {
+      state.activeNoteId = res.noteId;
       state.editorCtx = {
-        projId: proj.id,
-        noteId: recId,
-        loadedContent: draftEl.value,
-        loadedUpdatedAt: recStamp,
+        projId: res.projId,
+        noteId: res.noteId,
+        loadedContent: res.content,
+        loadedUpdatedAt: res.updatedAt,
         dirty: false
       };
       renderNoteTabs();
@@ -1018,55 +925,101 @@
       showToast("Open note was deleted elsewhere \u2014 saved your typing as a new note");
       return;
     }
-
-    if (liveNote.content !== draftEl.value) {
-      if (!prevEditorCtx.dirty) {
-        draftEl.value = liveNote.content;
-        state.editorCtx = {
-          projId: proj.id,
-          noteId: liveNote.id,
-          loadedContent: liveNote.content,
-          loadedUpdatedAt: liveNote.updatedAt || nowMs(),
-          dirty: false
-        };
-        if (state.notePreviewMode) renderDraftPreview();
-      } else {
-        var cTs = Core.nextStamp(Math.max(proj.updatedAt || 0, liveNote.updatedAt || 0));
-        var conflictId = liveNote.id + "_conflict_" + cTs;
-        proj.notes[conflictId] = {
-          id: conflictId,
-          title: liveNote.title + " (Cloud Version)",
-          content: liveNote.content,
-          sectionId: liveNote.sectionId,
-          sectionManual: true,
-          conflictOf: liveNote.id,
-          history: [],
-          createdAt: cTs,
-          updatedAt: cTs,
-          deletedAt: 0
-        };
-        Core.pushNoteHistory(liveNote, liveNote.title, liveNote.content, liveNote.updatedAt);
-        liveNote.content = draftEl.value;
-        liveNote.updatedAt = cTs + 1;
-        proj.updatedAt = cTs + 1;
-        state.editorCtx = {
-          projId: proj.id,
-          noteId: liveNote.id,
-          loadedContent: draftEl.value,
-          loadedUpdatedAt: cTs + 1,
-          dirty: false
-        };
-        renderNoteTabs();
-        schedulePersistAndSync(false);
-        showToast("Note changed on another device while typing \u2014 kept both versions");
-      }
+    if (res.outcome === "update_clean_editor") {
+      draftEl.value = res.content;
+      state.editorCtx = {
+        projId: res.projId,
+        noteId: res.noteId,
+        loadedContent: res.content,
+        loadedUpdatedAt: res.updatedAt,
+        dirty: false
+      };
+      if (state.notePreviewMode) renderDraftPreview();
+      return;
+    }
+    if (res.outcome === "kept_both_versions") {
+      state.editorCtx = {
+        projId: res.projId,
+        noteId: res.noteId,
+        loadedContent: res.content,
+        loadedUpdatedAt: res.updatedAt,
+        dirty: false
+      };
+      renderNoteTabs();
+      schedulePersistAndSync(false);
+      showToast("Note changed on another device while typing \u2014 kept both versions");
     }
   }
 
-  // ---------------- ETag Cloud Sync Engine (#14, #17, #18, Idea r10) ----------------
+  function decryptIncomingRemotePayload(rawRemote) {
+    if (!rawRemote || rawRemote.encrypted !== true) {
+      state.lastEncryptedCloudSample = null;
+      return Promise.resolve(rawRemote);
+    }
+    state.lastEncryptedCloudSample = rawRemote;
+    var candidates = [];
+    if (state.cloudPassphrase) candidates.push(state.cloudPassphrase);
+    if (state.previousCloudPassphrase && state.previousCloudPassphrase !== state.cloudPassphrase) {
+      candidates.push(state.previousCloudPassphrase);
+    }
+    if (candidates.length === 0) {
+      var reqErr = new Error("Encrypted cloud vault requires password");
+      reqErr.cloudPassRequired = true;
+      return Promise.reject(reqErr);
+    }
+    return decryptVaultPayload(rawRemote, candidates[0])
+      .catch(function (firstErr) {
+        if (candidates.length > 1) {
+          return decryptVaultPayload(rawRemote, candidates[1]);
+        }
+        throw firstErr;
+      })
+      .then(
+        function (dec) {
+          if (!state.pendingCloudDisable) {
+            state.cloudEncryptionEnabled = true;
+            saveCloudEncMeta(true);
+          }
+          return dec;
+        },
+        function () {
+          var badErr = new Error("Incorrect cloud encryption password");
+          badErr.badCloudPass = true;
+          throw badErr;
+        }
+      );
+  }
+
+  function showCloudPassModal(promptText, errorText) {
+    var descEl = byId("cloud-pass-desc");
+    var errEl = byId("cloud-pass-err");
+    var inpEl = byId("cloud-unlock-pass-inp");
+    if (descEl) {
+      descEl.textContent =
+        promptText ||
+        "Your Google cloud copy is protected with an encryption password. Enter it to decrypt and sync on this device.";
+    }
+    if (errEl) {
+      if (errorText) {
+        errEl.textContent = errorText;
+        errEl.style.display = "block";
+      } else {
+        errEl.textContent = "";
+        errEl.style.display = "none";
+      }
+    }
+    if (state.openModalId !== "cloud-pass-modal") {
+      openModal("cloud-pass-modal", true);
+    }
+    if (inpEl) {
+      setTimeout(function () { inpEl.focus(); }, 40);
+    }
+  }
+
+  // ---------------- ETag Cloud Sync Engine (#14, #17, #18, #43, Idea r10) ----------------
   function syncWithCloud(showFeedback, cloudOnlyPull, preserveLocalIfCloudEmpty) {
     var cfg = getFirebaseConfig();
-    if (!cfg || !state.auth || !state.auth.uid || state.pendingAuthSession) {
+    if (!cfg || !state.auth || !state.auth.uid || state.pendingAuthSession || state.isAppLocked) {
       return Promise.resolve();
     }
 
@@ -1110,18 +1063,9 @@
               }
               var etag = r.headers.get("etag") || null;
               return r.json().then(function (rawRemote) {
-                if (rawRemote && rawRemote.encrypted === true) {
-                  if (!state.cloudPassphrase) {
-                    var pErr = new Error("Cloud vault is encrypted");
-                    pErr.cloudPassRequired = true;
-                    throw pErr;
-                  }
-                  return decryptVaultPayload(rawRemote, state.cloudPassphrase).then(function (dec) {
-                    state.cloudEncryptionEnabled = true;
-                    return { remote: dec, etag: etag };
-                  });
-                }
-                return { remote: rawRemote, etag: etag };
+                return decryptIncomingRemotePayload(rawRemote).then(function (dec) {
+                  return { remote: dec, etag: etag };
+                });
               });
             })
             .then(function (pulled) {
@@ -1152,10 +1096,14 @@
             });
         }
 
+        var hadPendingDisable = state.pendingCloudDisable;
+        var hadFormatChange = state.forceCloudFormatPut;
+
         return Core.runEtagSyncEngine({
+          forcePut: Boolean(state.forceCloudFormatPut),
           getLocalVault: function () {
             if (state.vault) {
-              state.vault.cloudEncryptedMode = Boolean(state.cloudEncryptionEnabled);
+              state.vault.cloudEncryptedMode = Boolean(state.cloudEncryptionEnabled && !state.pendingCloudDisable);
             }
             return state.vault;
           },
@@ -1180,27 +1128,22 @@
                 return { status: r.status, etag: etag, data: null };
               }
               return r.json().then(function (rawRemote) {
-                if (rawRemote && rawRemote.encrypted === true) {
-                  if (!state.cloudPassphrase) {
-                    var pErr = new Error("Encrypted cloud vault requires password");
-                    pErr.cloudPassRequired = true;
-                    throw pErr;
-                  }
-                  return decryptVaultPayload(rawRemote, state.cloudPassphrase).then(function (dec) {
-                    state.cloudEncryptionEnabled = true;
-                    saveCloudEncMeta(true);
-                    return { status: r.status, etag: etag, data: dec };
-                  });
-                }
-                return { status: r.status, etag: etag, data: rawRemote };
+                return decryptIncomingRemotePayload(rawRemote).then(function (dec) {
+                  return { status: r.status, etag: etag, data: dec };
+                });
               });
             });
           },
           httpPut: function (mergedBody, putHeaders) {
-            var preparePayload =
-              state.cloudEncryptionEnabled && state.cloudPassphrase
-                ? encryptVaultPayload(mergedBody, state.cloudPassphrase)
-                : Promise.resolve(mergedBody);
+            var shouldEncrypt = Boolean(state.cloudEncryptionEnabled && !state.pendingCloudDisable);
+            if (shouldEncrypt && !state.cloudPassphrase) {
+              var pErr = new Error("Encrypted cloud vault requires password");
+              pErr.cloudPassRequired = true;
+              return Promise.reject(pErr);
+            }
+            var preparePayload = shouldEncrypt
+              ? encryptVaultPayload(mergedBody, state.cloudPassphrase)
+              : Promise.resolve(mergedBody);
 
             return preparePayload.then(function (payloadObj) {
               return fetch(url, {
@@ -1225,9 +1168,20 @@
           state.lastSyncedEtag = syncRes.etag;
           state.lastSyncedFingerprint = syncRes.fingerprint;
           state.baseNotes = syncRes.baseNotes;
+          if (!syncRes.skippedPut || hadFormatChange) {
+            state.previousCloudPassphrase = "";
+            state.pendingCloudDisable = false;
+            state.forceCloudFormatPut = false;
+            if (!state.cloudEncryptionEnabled) {
+              state.lastEncryptedCloudSample = null;
+            }
+          }
           saveSyncMetaForUid(state.auth.uid);
 
           renderAuthUi();
+          if (state.openModalId === "security-modal") {
+            renderSecurityModalStatus();
+          }
 
           if (syncRes.localChanged) {
             var editorFocused = document.activeElement === byId("draft-editor");
@@ -1250,9 +1204,13 @@
               "Kept conflict copy for " + syncRes.conflicts.length + " concurrently edited note(s)"
             );
           } else if (showFeedback) {
-            showToast(
-              syncRes.skippedPut ? "Already up to date with Google Cloud" : "Synced with Google Account"
-            );
+            if (hadPendingDisable) {
+              showToast("Cloud encryption disabled & plain JSON synced");
+            } else {
+              showToast(
+                syncRes.skippedPut ? "Already up to date with Google Cloud" : "Synced with Google Account"
+              );
+            }
           }
 
           if (state.syncQueued) {
@@ -1267,11 +1225,25 @@
         state.isSyncing = false;
         state.syncQueued = false;
 
+        if (err && err.badCloudPass) {
+          if (state.previousCloudPassphrase && !state.pendingCloudDisable) {
+            state.cloudPassphrase = "";
+            state.previousCloudPassphrase = "";
+          } else {
+            state.cloudPassphrase = "";
+          }
+          state.syncError = { kind: "other", message: "Wrong cloud password (Retry)" };
+          renderAuthUi();
+          if (state.openModalId === "security-modal") renderSecurityModalStatus();
+          showCloudPassModal("", "Incorrect cloud encryption password \u2014 please try again.");
+          return;
+        }
+
         if (err && err.cloudPassRequired) {
           state.syncError = { kind: "other", message: "Cloud Encrypted (Unlock)" };
           renderAuthUi();
-          if (!state.openModalId) {
-            openModal("cloud-pass-modal", true);
+          if (!state.openModalId || state.openModalId === "security-modal") {
+            showCloudPassModal("", "");
           }
           return;
         }
@@ -1458,7 +1430,7 @@
       });
   }
 
-  // ---------------- Security: App Lock & Cloud Encryption (Idea r10) ----------------
+  // ---------------- Security: App Lock & Cloud Encryption (Idea r10, #34, #43) ----------------
   function getAppLockConfig() {
     try {
       var raw = window.localStorage.getItem(LS_APP_LOCK_KEY);
@@ -1474,10 +1446,25 @@
     } catch (e) {}
   }
 
+  function setWorkspaceInert(isLocked) {
+    var layout = document.querySelector(".app-layout");
+    if (!layout) return;
+    if (isLocked) {
+      layout.setAttribute("inert", "");
+      layout.setAttribute("aria-hidden", "true");
+      layout.inert = true;
+    } else {
+      layout.removeAttribute("inert");
+      layout.removeAttribute("aria-hidden");
+      layout.inert = false;
+    }
+  }
+
   function checkAppLockOnBoot() {
     var cfg = getAppLockConfig();
     if (!cfg || !cfg.pinHash) {
       state.isAppLocked = false;
+      setWorkspaceInert(false);
       return;
     }
     lockAppScreen();
@@ -1487,8 +1474,15 @@
     var cfg = getAppLockConfig();
     if (!cfg || !cfg.pinHash) return;
     state.isAppLocked = true;
+    var openModals = document.querySelectorAll(".modal-backdrop.open");
+    for (var i = 0; i < openModals.length; i++) {
+      openModals[i].classList.remove("open");
+    }
+    state.openModalId = "";
+    state.modalInitialSnapshot = "";
     var side = byId("sidebar");
     if (side) side.classList.remove("open");
+    setWorkspaceInert(true);
     var overlay = byId("lock-overlay");
     var bioBtn = byId("btn-unlock-bio");
     var msgEl = byId("lock-msg");
@@ -1502,11 +1496,33 @@
     if (pinInp) setTimeout(function () { pinInp.focus(); }, 50);
   }
 
+  function onAppUnlocked() {
+    state.isAppLocked = false;
+    setWorkspaceInert(false);
+    var overlay = byId("lock-overlay");
+    if (overlay) overlay.classList.remove("open");
+    var pinInp = byId("lock-pin-inp");
+    if (pinInp) pinInp.value = "";
+    var msgEl = byId("lock-msg");
+    if (msgEl) msgEl.style.display = "none";
+
+    if (state.deferredBootPending) {
+      state.deferredBootPending = false;
+      checkRelayAndShareParamsOnBoot();
+      renderAll();
+      initDesktopAutomation();
+      registerOfflineServiceWorker();
+      checkLatestGitHubRelease();
+    }
+    if (state.auth && state.auth.uid) {
+      syncWithCloud(false);
+    }
+  }
+
   function unlockAppWithPin() {
     var cfg = getAppLockConfig();
     if (!cfg || !cfg.pinHash) {
-      byId("lock-overlay").classList.remove("open");
-      state.isAppLocked = false;
+      onAppUnlocked();
       return;
     }
     var entered = byId("lock-pin-inp").value.trim();
@@ -1516,10 +1532,7 @@
     derivePbkdf2Bits(entered, b64ToBytes(cfg.salt), cfg.iter || 120000)
       .then(function (bits) {
         if (bytesToB64(bits) === cfg.pinHash) {
-          state.isAppLocked = false;
-          byId("lock-overlay").classList.remove("open");
-          byId("lock-pin-inp").value = "";
-          if (msgEl) msgEl.style.display = "none";
+          onAppUnlocked();
         } else if (msgEl) {
           msgEl.textContent = "Incorrect PIN";
           msgEl.style.display = "block";
@@ -1603,8 +1616,7 @@
       })
       .then(function (assertion) {
         if (assertion) {
-          state.isAppLocked = false;
-          byId("lock-overlay").classList.remove("open");
+          onAppUnlocked();
         }
       })
       .catch(function () {
@@ -1656,7 +1668,7 @@
       pollWatchedFolder(false);
     }
     setInterval(function () {
-      if (state.watchFolderPath && !state.openModalId && !state.pendingWatchedFile) {
+      if (!state.isAppLocked && state.watchFolderPath && !state.openModalId && !state.pendingWatchedFile) {
         pollWatchedFolder(false);
       }
     }, 45000);
@@ -2383,8 +2395,12 @@
 
   function renderTrashModal() {
     var wrap = byId("trash-list");
+    var emptyBtn = byId("btn-empty-trash");
     if (!wrap || !state.vault) return;
     var entries = Core.getTrashEntries(state.vault);
+    if (emptyBtn) {
+      emptyBtn.style.display = entries.length > 0 ? "inline-flex" : "none";
+    }
     if (entries.length === 0) {
       wrap.innerHTML = '<div class="empty-hint">Trash is empty.</div>';
       return;
@@ -2405,13 +2421,21 @@
         " \u2022 Deleted " +
         escHtml(formatDateTime(e.deletedAt)) +
         "</div></div>" +
+        '<div class="flex-row">' +
         '<button type="button" class="btn btn-sm btn-accent" data-action="restore-trash-entry" data-kind="' +
         escHtml(e.kind) +
         '" data-proj-id="' +
         escHtml(e.projId) +
         '" data-entity-id="' +
         escHtml(e.id) +
-        '">Restore</button></div>';
+        '">Restore</button>' +
+        '<button type="button" class="btn btn-sm btn-danger" data-action="purge-trash-entry" data-kind="' +
+        escHtml(e.kind) +
+        '" data-proj-id="' +
+        escHtml(e.projId) +
+        '" data-entity-id="' +
+        escHtml(e.id) +
+        '">Delete Forever</button></div></div>';
     }
     wrap.innerHTML = html;
   }
@@ -2686,6 +2710,9 @@
 
   // ---------------- Action Router ----------------
   function handleAction(action, btn) {
+    if (!Core.isActionAllowedWhenLocked(state.isAppLocked, action)) {
+      return;
+    }
     var proj = getActiveProject();
 
     if (action === "unlock-pin") {
@@ -2814,6 +2841,36 @@
         schedulePersistAndSync(false);
         showToast("Restored from Trash");
       }
+      return;
+    }
+    if (action === "purge-trash-entry") {
+      if (!window.confirm("Permanently delete this item? Its text and history will be wiped and cannot be restored.")) {
+        return;
+      }
+      var pDesc = {
+        kind: btn.getAttribute("data-kind"),
+        projId: btn.getAttribute("data-proj-id"),
+        id: btn.getAttribute("data-entity-id")
+      };
+      if (Core.purgeTrashEntry(state.vault, pDesc, nowMs())) {
+        if (state.lastDeleted && state.lastDeleted.id === pDesc.id) state.lastDeleted = null;
+        renderTrashModal();
+        renderTrashBadge();
+        schedulePersistAndSync(false);
+        showToast("Permanently deleted from Trash");
+      }
+      return;
+    }
+    if (action === "empty-trash") {
+      if (!window.confirm("Empty Trash forever? All deleted projects, notes, and tasks will be permanently wiped.")) {
+        return;
+      }
+      var purgedCnt = Core.emptyTrash(state.vault, nowMs());
+      state.lastDeleted = null;
+      renderTrashModal();
+      renderTrashBadge();
+      schedulePersistAndSync(false);
+      showToast("Emptied Trash (" + purgedCnt + " item(s) permanently wiped)");
       return;
     }
     if (action === "undo-last-delete") {
@@ -3526,15 +3583,30 @@
         showToast("Use at least 6 characters for cloud encryption password");
         return;
       }
+      if (state.cloudEncryptionEnabled && !state.cloudPassphrase && state.auth && state.auth.uid) {
+        showCloudPassModal(
+          "Unlock your current encrypted cloud vault first before changing to a new password.",
+          ""
+        );
+        return;
+      }
+      if (state.cloudEncryptionEnabled && state.cloudPassphrase && state.cloudPassphrase !== cPass) {
+        state.previousCloudPassphrase = state.cloudPassphrase;
+      }
       state.cloudPassphrase = cPass;
       state.cloudEncryptionEnabled = true;
+      state.pendingCloudDisable = false;
+      state.pendingDisableAfterUnlock = false;
+      state.forceCloudFormatPut = true;
       saveCloudEncMeta(true);
-      state.lastSyncedEtag = null;
-      state.lastSyncedFingerprint = "";
       byId("sec-cloud-pass-inp").value = "";
       renderSecurityModalStatus();
       renderAuthUi();
-      schedulePersistAndSync(false);
+      if (state.auth && state.auth.uid) {
+        syncWithCloud(true);
+      } else {
+        schedulePersistAndSync(false);
+      }
       showToast("AES-256-GCM cloud encryption enabled");
       return;
     }
@@ -3542,26 +3614,77 @@
       if (!window.confirm("Disable cloud encryption and store standard JSON inside your private Google UID?")) {
         return;
       }
-      state.cloudEncryptionEnabled = false;
+      if (state.cloudEncryptionEnabled && !state.cloudPassphrase && state.auth && state.auth.uid) {
+        state.pendingDisableAfterUnlock = true;
+        showCloudPassModal(
+          "Enter your current cloud password once to decrypt and disable cloud encryption.",
+          ""
+        );
+        return;
+      }
+      state.previousCloudPassphrase = state.cloudPassphrase;
       state.cloudPassphrase = "";
+      state.cloudEncryptionEnabled = false;
+      state.pendingCloudDisable = true;
+      state.pendingDisableAfterUnlock = false;
+      state.forceCloudFormatPut = true;
       saveCloudEncMeta(false);
-      state.lastSyncedEtag = null;
-      state.lastSyncedFingerprint = "";
       renderSecurityModalStatus();
       renderAuthUi();
-      schedulePersistAndSync(false);
-      showToast("Cloud encryption disabled");
+      if (state.auth && state.auth.uid) {
+        syncWithCloud(true);
+      } else {
+        state.pendingCloudDisable = false;
+        state.forceCloudFormatPut = false;
+        state.previousCloudPassphrase = "";
+        schedulePersistAndSync(false);
+        showToast("Cloud encryption disabled");
+      }
       return;
     }
     if (action === "submit-cloud-unlock-pass") {
       var uPass = byId("cloud-unlock-pass-inp").value.trim();
       if (!uPass) return;
-      state.cloudPassphrase = uPass;
-      state.cloudEncryptionEnabled = true;
-      saveCloudEncMeta(true);
-      byId("cloud-unlock-pass-inp").value = "";
-      closeAllModals(true);
-      syncWithCloud(true);
+      var errEl = byId("cloud-pass-err");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.style.display = "none";
+      }
+      var verifyPromise = state.lastEncryptedCloudSample
+        ? decryptVaultPayload(state.lastEncryptedCloudSample, uPass)
+        : Promise.resolve(null);
+
+      verifyPromise
+        .then(function () {
+          byId("cloud-unlock-pass-inp").value = "";
+          if (state.pendingDisableAfterUnlock) {
+            state.pendingDisableAfterUnlock = false;
+            state.previousCloudPassphrase = uPass;
+            state.cloudPassphrase = "";
+            state.cloudEncryptionEnabled = false;
+            state.pendingCloudDisable = true;
+            state.forceCloudFormatPut = true;
+            saveCloudEncMeta(false);
+            closeAllModals(true);
+            renderAuthUi();
+            syncWithCloud(true);
+            return;
+          }
+          state.cloudPassphrase = uPass;
+          state.cloudEncryptionEnabled = true;
+          state.pendingCloudDisable = false;
+          saveCloudEncMeta(true);
+          closeAllModals(true);
+          renderAuthUi();
+          syncWithCloud(true);
+        })
+        .catch(function () {
+          state.cloudPassphrase = "";
+          if (errEl) {
+            errEl.textContent = "Incorrect cloud encryption password \u2014 please try again.";
+            errEl.style.display = "block";
+          }
+        });
       return;
     }
 
@@ -3735,13 +3858,70 @@
       return;
     }
     if (action === "google-logout") {
+      openModal("signout-modal", true);
+      return;
+    }
+    if (action === "confirm-signout-keep") {
+      var prevUid = state.auth && state.auth.uid;
       saveAuthSession(null);
+      state.cloudPassphrase = "";
+      state.previousCloudPassphrase = "";
+      state.lastEncryptedCloudSample = null;
+      try {
+        if (prevUid) window.localStorage.removeItem(LS_SYNC_META_PREFIX + prevUid);
+      } catch (e) {}
       if (window.firebase && window.firebase.auth) {
-        try {
-          window.firebase.auth().signOut();
-        } catch (e) {}
+        try { window.firebase.auth().signOut(); } catch (e) {}
       }
-      showToast("Signed out (local vault protected by owner check)");
+      closeAllModals(true);
+      showToast("Signed out (local vault kept on this device)");
+      return;
+    }
+    if (action === "confirm-signout-wipe") {
+      if (!window.confirm("Sign out and wipe all local projects, notes, tasks, and lock settings from this device? (Your Google Cloud copy is untouched.)")) {
+        return;
+      }
+      var wipeUid = state.auth && state.auth.uid;
+      saveAuthSession(null);
+      saveVaultOwner(null);
+      state.cloudPassphrase = "";
+      state.previousCloudPassphrase = "";
+      state.cloudEncryptionEnabled = false;
+      state.pendingCloudDisable = false;
+      state.forceCloudFormatPut = false;
+      state.lastEncryptedCloudSample = null;
+      state.lastSyncedEtag = null;
+      state.lastSyncedFingerprint = "";
+      state.baseNotes = null;
+      state.hasPreImportBackup = false;
+      state.lastDeleted = null;
+      if (window.firebase && window.firebase.auth) {
+        try { window.firebase.auth().signOut(); } catch (e) {}
+      }
+      try {
+        window.localStorage.removeItem(LS_MIRROR_KEY);
+        window.localStorage.removeItem(LS_APP_LOCK_KEY);
+        window.localStorage.removeItem(LS_CLOUD_ENC_META_KEY);
+        window.localStorage.removeItem(LS_OAUTH_PENDING_KEY);
+        Object.keys(window.localStorage).forEach(function (k) {
+          if (k.indexOf(LS_SYNC_META_PREFIX) === 0) {
+            window.localStorage.removeItem(k);
+          }
+        });
+      } catch (e) {}
+      state.vault = Core.createEmptyVault({ isAutoStarter: true });
+      state.activeProjectId = null;
+      state.activeSectionId = "all";
+      state.activeNoteId = null;
+      Promise.all([
+        idbSet(VAULT_KEY, state.vault).catch(function () {}),
+        idbSet(PRE_IMPORT_BACKUP_KEY, null).catch(function () {}),
+        wipeUid ? idbSet(SYNC_META_IDB_PREFIX + wipeUid, null).catch(function () {}) : Promise.resolve()
+      ]).then(function () {
+        closeAllModals(true);
+        renderAll();
+        showToast("Signed out & wiped local device data");
+      });
       return;
     }
   }
@@ -3749,6 +3929,10 @@
   // ---------------- Drag-and-Drop Board Handlers (Idea r5) ----------------
   function bindBoardDragAndDrop() {
     document.addEventListener("dragstart", function (e) {
+      if (state.isAppLocked) {
+        e.preventDefault();
+        return;
+      }
       var card = e.target.closest && e.target.closest(".item-card[data-card-item-id]");
       if (!card) return;
       state.dragItemId = card.getAttribute("data-card-item-id") || "";
@@ -3864,6 +4048,7 @@
     });
 
     document.addEventListener("change", function (e) {
+      if (state.isAppLocked) return;
       var t = e.target;
       if (!t) return;
       if (t.getAttribute("data-action") === "toggle-md-check") {
@@ -4102,7 +4287,41 @@
     }
 
     document.addEventListener("keydown", function (e) {
-      if (state.isAppLocked) return;
+      if (state.isAppLocked) {
+        var overlay = byId("lock-overlay");
+        if (e.key === "Tab" && overlay) {
+          var candidates = overlay.querySelectorAll("input, button");
+          var focusables = [];
+          for (var fi = 0; fi < candidates.length; fi++) {
+            var el = candidates[fi];
+            if (!el.disabled && el.offsetParent !== null) focusables.push(el);
+          }
+          if (focusables.length > 0) {
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            var cur = document.activeElement;
+            if (!overlay.contains(cur)) {
+              e.preventDefault();
+              first.focus();
+            } else if (e.shiftKey && cur === first) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && cur === last) {
+              e.preventDefault();
+              first.focus();
+            }
+          } else {
+            e.preventDefault();
+          }
+          return;
+        }
+        if (overlay && !overlay.contains(document.activeElement)) {
+          e.preventDefault();
+          var pinBox = byId("lock-pin-inp");
+          if (pinBox) pinBox.focus();
+        }
+        return;
+      }
 
       if (e.key === "Escape") {
         if (state.openModalId) {
@@ -4342,6 +4561,10 @@
       persistLocalImmediate();
       bindEvents();
       checkAppLockOnBoot();
+      if (state.isAppLocked) {
+        state.deferredBootPending = true;
+        return;
+      }
       checkRelayAndShareParamsOnBoot();
       renderAll();
       initDesktopAutomation();

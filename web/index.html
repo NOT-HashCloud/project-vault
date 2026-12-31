@@ -58,6 +58,8 @@
     #lock-msg,
     #relay-fallback-wrap,
     #toast-undo-btn,
+    #cloud-pass-err,
+    #btn-empty-trash,
     #sec-manage-row,
     #import-vault-inp {
       display: none;
@@ -1145,6 +1147,7 @@
       <div class="soft-copy">Deleted projects, sections, notes, and tasks can be restored here for 30 days.</div>
       <div class="scroll-list" id="trash-list"></div>
       <div class="modal-foot">
+        <button type="button" class="btn btn-danger" id="btn-empty-trash" data-action="empty-trash">Empty Trash Forever</button>
         <button type="button" class="btn" data-action="close-modals">Close</button>
       </div>
     </div>
@@ -1199,14 +1202,31 @@
         <span>Unlock Encrypted Cloud Vault</span>
         <button type="button" class="btn btn-sm" data-action="close-modals">Later</button>
       </div>
-      <div class="soft-copy">Your Google cloud copy is protected with an encryption password. Enter it to decrypt and sync on this device.</div>
+      <div class="soft-copy" id="cloud-pass-desc">Your Google cloud copy is protected with an encryption password. Enter it to decrypt and sync on this device.</div>
       <div class="field">
         <label for="cloud-unlock-pass-inp">Cloud Encryption Password</label>
         <input type="password" class="inp" id="cloud-unlock-pass-inp" autocomplete="off" placeholder="Enter cloud password..." />
       </div>
+      <div id="cloud-pass-err" class="err-copy"></div>
       <div class="modal-foot">
         <button type="button" class="btn" data-action="close-modals">Work Offline</button>
         <button type="button" class="btn btn-accent" data-action="submit-cloud-unlock-pass">Decrypt &amp; Sync</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sign Out & Local Data Hygiene Modal (#35) -->
+  <div class="modal-backdrop" id="signout-modal">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <span>Sign Out of Google Sync</span>
+        <button type="button" class="btn btn-sm" data-action="close-modals">Cancel</button>
+      </div>
+      <div class="soft-copy">Choose whether to keep your offline vault on this device or wipe all local device data (recommended on shared PCs).</div>
+      <div class="flex-col">
+        <button type="button" class="btn btn-accent" data-action="confirm-signout-keep">Sign Out (Keep Local Vault)</button>
+        <button type="button" class="btn btn-danger" data-action="confirm-signout-wipe">Sign Out &amp; Wipe Local Device Data</button>
+        <button type="button" class="btn" data-action="close-modals">Cancel</button>
       </div>
     </div>
   </div>

@@ -643,5 +643,160 @@ function encodeWordBase31(w) {
     assert.strictEqual(firstSyncNoBase.merged.projects.p1.notes.n1.history.length, 1);
   });
 
+  await test("#7 & #8 Focused open-note reconciliation updates clean screen text, preserves dual-typing, and recovers deleted notes", function () {
+    var v = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Editor Guard",
+          subtitle: "",
+          createdAt: T0 - 5000,
+          updatedAt: T0,
+          deletedAt: 0,
+          notes: {
+            n1: { id: "n1", title: "Live Spec", content: "Remote updated v2", sectionId: "sec_general", createdAt: T0 - 4000, updatedAt: T0 + 500, deletedAt: 0 }
+          },
+          items: {}
+        }
+      }
+    }, T0 + 500);
+
+    var cleanSnap = { projId: "p1", noteId: "n1", loadedContent: "Old v1", loadedUpdatedAt: T0, dirty: false };
+    var rClean = Core.reconcileOpenEditorState(v, cleanSnap, "Old v1", "sec_general", T0 + 600);
+    assert.strictEqual(rClean.outcome, "update_clean_editor");
+    assert.strictEqual(rClean.content, "Remote updated v2");
+
+    var dirtySnap = { projId: "p1", noteId: "n1", loadedContent: "Old v1", loadedUpdatedAt: T0, dirty: true };
+    var rBoth = Core.reconcileOpenEditorState(v, dirtySnap, "My local unsaved typing", "sec_general", T0 + 700);
+    assert.strictEqual(rBoth.outcome, "kept_both_versions");
+    assert.strictEqual(v.projects.p1.notes.n1.content, "My local unsaved typing");
+    assert.strictEqual(v.projects.p1.notes[rBoth.conflictNoteId].content, "Remote updated v2");
+
+    v.projects.p1.notes.n1.deletedAt = T0 + 900;
+    v.projects.p1.notes.n1.updatedAt = T0 + 900;
+    var rRec = Core.reconcileOpenEditorState(v, dirtySnap, "Typed while phone deleted note", "sec_general", T0 + 1000);
+    assert.strictEqual(rRec.outcome, "recovered_deleted");
+    assert.strictEqual(v.projects.p1.notes[rRec.noteId].content, "Typed while phone deleted note");
+    assert.ok(v.projects.p1.notes[rRec.noteId].title.indexOf("(Recovered)") >= 0);
+  });
+
+  await test("#34 App Lock action gate blocks all workspace/modal actions while locked and allows only PIN/Biometric unlock", function () {
+    assert.strictEqual(Core.isActionAllowedWhenLocked(true, "open-settings"), false);
+    assert.strictEqual(Core.isActionAllowedWhenLocked(true, "export-vault"), false);
+    assert.strictEqual(Core.isActionAllowedWhenLocked(true, "new-project"), false);
+    assert.strictEqual(Core.isActionAllowedWhenLocked(true, "delete-item"), false);
+    assert.strictEqual(Core.isActionAllowedWhenLocked(true, "unlock-pin"), true);
+    assert.strictEqual(Core.isActionAllowedWhenLocked(true, "unlock-biometric"), true);
+    assert.strictEqual(Core.isActionAllowedWhenLocked(false, "open-settings"), true);
+  });
+
+  await test("#35 Empty Trash / Delete Forever wipes deleted text across exports + cloud sync and prunes >30-day tombstones", function () {
+    var v = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Privacy App",
+          subtitle: "",
+          createdAt: T0 - 9000,
+          updatedAt: T0,
+          deletedAt: 0,
+          notes: {
+            n_keep: { id: "n_keep", title: "Keep", content: "Active note", sectionId: "sec_general", createdAt: T0 - 8000, updatedAt: T0, deletedAt: 0 },
+            n_secret: {
+              id: "n_secret",
+              title: "Retired TokenTitle",
+              content: "TOP_SECRET_DELETED_STRING_991",
+              sectionId: "sec_general",
+              history: [{ ts: T0 - 5000, title: "Old", content: "OLD_HISTORY_SECRET_882" }],
+              createdAt: T0 - 7000,
+              updatedAt: T0 - 500,
+              deletedAt: T0 - 500
+            },
+            n_expired: {
+              id: "n_expired",
+              title: "Expired 45d Ago",
+              content: "EXPIRED_45_DAYS_SECRET",
+              sectionId: "sec_general",
+              createdAt: T0 - 50 * 86400000,
+              updatedAt: T0 - 45 * 86400000,
+              deletedAt: T0 - 45 * 86400000
+            }
+          },
+          items: {}
+        }
+      }
+    }, T0);
+
+    assert.strictEqual(v.projects.p1.notes.n_expired, undefined, ">30-day tombstone must be pruned automatically");
+    var cloudBeforePurge = JSON.parse(JSON.stringify(v));
+
+    assert.strictEqual(Core.getTrashEntries(v, T0).length, 1);
+    var purgedCount = Core.emptyTrash(v, T0 + 1000);
+    assert.strictEqual(purgedCount, 1);
+    assert.strictEqual(Core.getTrashEntries(v, T0 + 1000).length, 0);
+
+    var exportedJson = JSON.stringify(v);
+    assert.strictEqual(exportedJson.indexOf("TOP_SECRET_DELETED_STRING_991"), -1);
+    assert.strictEqual(exportedJson.indexOf("OLD_HISTORY_SECRET_882"), -1);
+    assert.strictEqual(exportedJson.indexOf("Retired TokenTitle"), -1);
+
+    var afterCloudMerge = Core.mergeVaults(v, cloudBeforePurge, { nowMs: T0 + 2000 }).merged;
+    assert.strictEqual(JSON.stringify(afterCloudMerge).indexOf("TOP_SECRET_DELETED_STRING_991"), -1, "Cloud sync must not resurrect purged note text");
+  });
+
+  await test("#43 AES-256-GCM cloud encryption encrypts/decrypts, rejects wrong password, rotates password, and forcePut uploads format changes", async function () {
+    var plainVault = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: Core.createStarterProject("Encrypted Proj", "", { id: "p1", nowMs: T0, isAutoStarter: false })
+      }
+    }, T0);
+
+    var enc1 = await Core.encryptVaultPayload(plainVault, "pass_alpha_123", 12000);
+    assert.strictEqual(enc1.encrypted, true);
+    assert.strictEqual(JSON.stringify(enc1).indexOf("Encrypted Proj"), -1);
+
+    var wrongRejected = false;
+    try {
+      await Core.decryptVaultPayload(enc1, "wrong_password_999");
+    } catch (e) {
+      wrongRejected = true;
+    }
+    assert.strictEqual(wrongRejected, true, "Wrong password must reject decryption");
+
+    var dec1 = await Core.decryptVaultPayload(enc1, "pass_alpha_123");
+    assert.strictEqual(dec1.projects.p1.name, "Encrypted Proj");
+
+    var enc2 = await Core.encryptVaultPayload(dec1, "pass_rotated_456", 12000);
+    var dec2 = await Core.decryptVaultPayload(enc2, "pass_rotated_456");
+    assert.strictEqual(dec2.projects.p1.name, "Encrypted Proj");
+
+    var putCount = 0;
+    var fp = Core.vaultContentFingerprint(plainVault);
+    var forcedRes = await Core.runEtagSyncEngine({
+      forcePut: true,
+      getLocalVault: function () { return plainVault; },
+      setLocalVault: function (v) { plainVault = v; },
+      lastSyncedEtag: "etag_same",
+      lastSyncedFingerprint: fp,
+      nowMs: T0 + 100,
+      httpGet: function (hdrs) {
+        assert.strictEqual(hdrs["If-None-Match"], undefined, "forcePut must not send If-None-Match");
+        return Promise.resolve({ status: 200, etag: "etag_same", data: JSON.parse(JSON.stringify(plainVault)) });
+      },
+      httpPut: function () {
+        putCount++;
+        return Promise.resolve({ status: 200, etag: "etag_new_enc" });
+      }
+    });
+    assert.strictEqual(forcedRes.skippedPut, false);
+    assert.strictEqual(putCount, 1, "forcePut must upload re-encrypted or disabled-encryption payload even when vault content is unchanged");
+  });
+
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
 })();
