@@ -798,5 +798,73 @@ function encodeWordBase31(w) {
     assert.strictEqual(putCount, 1, "forcePut must upload re-encrypted or disabled-encryption payload even when vault content is unchanged");
   });
 
+  await test("#36 Column reorder helper moves items up/down within pin group without disturbing pinned-first order", function () {
+    var proj = Core.createStarterProject("Board App", "", { id: "p_ord", nowMs: T0, isAutoStarter: false });
+    proj.items = {
+      pin1: { id: "pin1", title: "Pinned Top", bucket: "todo", notes: "", sectionId: "sec_general", pinned: true, order: null, createdAt: T0, updatedAt: T0 + 300, deletedAt: 0 },
+      u1:   { id: "u1", title: "Unpinned 1", bucket: "todo", notes: "", sectionId: "sec_general", pinned: false, order: null, createdAt: T0, updatedAt: T0 + 200, deletedAt: 0 },
+      u2:   { id: "u2", title: "Unpinned 2", bucket: "todo", notes: "", sectionId: "sec_general", pinned: false, order: null, createdAt: T0, updatedAt: T0 + 100, deletedAt: 0 }
+    };
+    assert.strictEqual(Core.reorderBucketItemByStep(proj, "u1", "all", -1, T0 + 500), false, "First unpinned item cannot jump above pinned group");
+    assert.strictEqual(Core.reorderBucketItemByStep(proj, "u2", "all", -1, T0 + 600), true);
+    var orderedIds = Core.getLiveItems(proj, "all").map(function (x) { return x.id; });
+    assert.deepStrictEqual(orderedIds, ["pin1", "u2", "u1"]);
+  });
+
+  await test("#37 Smart Note History preserves pre-session baseline, ignores <15-char noise, and coalesces rapid burst pauses", function () {
+    var note = {
+      id: "n_hist",
+      title: "Architecture",
+      content: "Day 1 baseline content",
+      history: [
+        { ts: T0 - 3 * 86400000, title: "Architecture", content: "Day -3 version" },
+        { ts: T0 - 2 * 86400000, title: "Architecture", content: "Day -2 version" },
+        { ts: T0 - 1 * 86400000, title: "Architecture", content: "Day -1 version" }
+      ]
+    };
+
+    note.content = "Day 1 baseline content + first major paragraph added in today session";
+    assert.strictEqual(Core.recordNoteBaselineIfDue(note, "Architecture", "Day 1 baseline content", T0, T0 + 1000), true);
+    assert.strictEqual(note.history.length, 4);
+    assert.strictEqual(note.history[3].content, "Day 1 baseline content");
+
+    note.content = "Day 1 baseline content!";
+    assert.strictEqual(
+      Core.recordNoteBaselineIfDue(note, "Architecture", "Day 1 baseline content?", T0 + 20000, T0 + 20000),
+      false,
+      "<15-char noise within 10m session must be ignored"
+    );
+
+    var pause1 = "Day 1 baseline content + first major paragraph added in today session";
+    var pause2 = pause1 + " + second substantial paragraph added 1m later";
+    var pause3 = pause2 + " + third substantial paragraph added 2m later";
+    note.content = pause2;
+    assert.strictEqual(Core.recordNoteBaselineIfDue(note, "Architecture", pause1, T0 + 60000, T0 + 60000), true);
+    assert.strictEqual(note.history.length, 5);
+
+    note.content = pause3;
+    assert.strictEqual(Core.recordNoteBaselineIfDue(note, "Architecture", pause2, T0 + 120000, T0 + 120000), true);
+    assert.strictEqual(note.history.length, 5, "Burst checkpoint within 10m must coalesce in place without evicting older days");
+    assert.strictEqual(note.history[0].content, "Day -3 version");
+    assert.strictEqual(note.history[3].content, "Day 1 baseline content");
+    assert.strictEqual(note.history[4].content, pause2);
+  });
+
+  await test("#38 Markdown View protects ** and links inside inline backticks and renders numbered lists as <ol>", function () {
+    var md = [
+      "Check `src/**/*.rs` and `lib/**/*.rs` plus `[raw](https://example.com)` and **Real Bold**.",
+      "1. First step",
+      "2. Second step",
+      "- Bullet item"
+    ].join("\n");
+    var out = Core.renderMarkdownHtml(md).html;
+    assert.ok(out.indexOf('<code class="md-inline-code">src/**/*.rs</code>') >= 0, "Glob ** inside backticks must remain untouched");
+    assert.ok(out.indexOf('<code class="md-inline-code">lib/**/*.rs</code>') >= 0, "Pair of ** globs across two code spans must not turn into <strong>");
+    assert.ok(out.indexOf('<code class="md-inline-code">[raw](https://example.com)</code>') >= 0, "Markdown link inside backticks must remain literal code");
+    assert.ok(out.indexOf("<strong>Real Bold</strong>") >= 0);
+    assert.ok(out.indexOf('<ol class="md-ol"><li dir="auto">First step</li><li dir="auto">Second step</li></ol>') >= 0, "1./2. lines must render inside <ol>");
+    assert.ok(out.indexOf('<ul class="md-ul"><li dir="auto">Bullet item</li></ul>') >= 0);
+  });
+
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
 })();

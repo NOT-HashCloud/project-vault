@@ -149,6 +149,26 @@
     return out;
   }
 
+  var HISTORY_SESSION_GAP_MS = 600000;
+  var HISTORY_MIN_CHAR_DELTA = 15;
+
+  function countTextDeltaChars(aStr, bStr) {
+    var a = String(aStr == null ? "" : aStr);
+    var b = String(bStr == null ? "" : bStr);
+    if (a === b) return 0;
+    var minLen = Math.min(a.length, b.length);
+    var p = 0;
+    while (p < minLen && a.charCodeAt(p) === b.charCodeAt(p)) p++;
+    var s = 0;
+    while (
+      s < minLen - p &&
+      a.charCodeAt(a.length - 1 - s) === b.charCodeAt(b.length - 1 - s)
+    ) {
+      s++;
+    }
+    return Math.max(a.length - p - s, b.length - p - s);
+  }
+
   function pushNoteHistory(note, prevTitle, prevContent, prevTs) {
     if (!note || typeof note !== "object") return false;
     var oldTxt = String(prevContent == null ? "" : prevContent);
@@ -162,6 +182,58 @@
       title: String(prevTitle || note.title || "Draft"),
       content: oldTxt
     });
+    if (note.history.length > MAX_NOTE_HISTORY) {
+      note.history = note.history.slice(note.history.length - MAX_NOTE_HISTORY);
+    }
+    return true;
+  }
+
+  // FIX #37: Smart pause-point history archiver -- ignores tiny <15-char noise within a 10m session
+  // and coalesces intermediate session checkpoints so older days' snapshots are not evicted.
+  function recordNoteBaselineIfDue(note, prevTitle, prevContent, prevTs, nowRef) {
+    if (!note || typeof note !== "object") return false;
+    var oldTxt = String(prevContent == null ? "" : prevContent);
+    var curTxt = String(note.content == null ? "" : note.content);
+    if (!oldTxt.trim() || oldTxt === curTxt) return false;
+    if (!Array.isArray(note.history)) note.history = [];
+
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var snapTs = Number(prevTs) > 0 ? Number(prevTs) : ref;
+    var snapTitle = String(prevTitle || note.title || "Draft");
+    var last = note.history.length > 0 ? note.history[note.history.length - 1] : null;
+    if (last && last.content === oldTxt) return false;
+
+    if (!last) {
+      note.history.push({ ts: snapTs, title: snapTitle, content: oldTxt });
+      return true;
+    }
+
+    var ageSinceLast = ref - (Number(last.ts) || 0);
+    if (ageSinceLast >= HISTORY_SESSION_GAP_MS) {
+      note.history.push({ ts: snapTs, title: snapTitle, content: oldTxt });
+      if (note.history.length > MAX_NOTE_HISTORY) {
+        note.history = note.history.slice(note.history.length - MAX_NOTE_HISTORY);
+      }
+      return true;
+    }
+
+    if (countTextDeltaChars(last.content, oldTxt) < HISTORY_MIN_CHAR_DELTA) {
+      return false;
+    }
+
+    if (note.history.length >= 2) {
+      var prev = note.history[note.history.length - 2];
+      if ((Number(last.ts) || 0) - (Number(prev.ts) || 0) < HISTORY_SESSION_GAP_MS) {
+        note.history[note.history.length - 1] = {
+          ts: snapTs,
+          title: snapTitle,
+          content: oldTxt
+        };
+        return true;
+      }
+    }
+
+    note.history.push({ ts: snapTs, title: snapTitle, content: oldTxt });
     if (note.history.length > MAX_NOTE_HISTORY) {
       note.history = note.history.slice(note.history.length - MAX_NOTE_HISTORY);
     }
@@ -321,6 +393,45 @@
       list.push(it);
     });
     return sortBucketItems(list);
+  }
+
+  // FIX #36: Touch & button-friendly column reorder within the same bucket and pin group
+  function reorderBucketItemByStep(proj, itemId, filterSecId, delta, nowRef) {
+    if (!proj || !proj.items || !proj.items[itemId]) return false;
+    var target = proj.items[itemId];
+    if (target.deletedAt) return false;
+    var scope = filterSecId && filterSecId !== "all" ? filterSecId : "all";
+    var peers = getLiveItems(proj, scope).filter(function (x) {
+      return x.bucket === target.bucket && Boolean(x.pinned) === Boolean(target.pinned);
+    });
+    var idx = -1;
+    for (var i = 0; i < peers.length; i++) {
+      if (peers[i].id === itemId) {
+        idx = i;
+        break;
+      }
+    }
+    var step = Number(delta) < 0 ? -1 : 1;
+    var swapIdx = idx + step;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= peers.length) return false;
+
+    var neighbor = peers[swapIdx];
+    peers[swapIdx] = target;
+    peers[idx] = neighbor;
+
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var ts = nextStamp(proj.updatedAt, ref);
+    for (var k = 0; k < peers.length; k++) {
+      var it = peers[k];
+      var nextOrd = (k + 1) * 100;
+      if (it.order !== nextOrd || it.id === target.id || it.id === neighbor.id) {
+        ts = nextStamp(Math.max(ts, Number(it.updatedAt) || 0), ref);
+        it.order = nextOrd;
+        it.updatedAt = ts;
+      }
+    }
+    proj.updatedAt = ts;
+    return true;
   }
 
   // FIX #11: Detect untouched auto-created starter projects so new devices never upload "My First Project"
@@ -2519,17 +2630,39 @@
     };
   }
 
-  // ---------------- Safe Markdown, Checklists & Code Copy (#09, Idea r7) ----------------
+  // ---------------- Safe Markdown, Checklists & Code Copy (#09, #38, Idea r7) ----------------
   function formatInlineMarkdown(escapedLine) {
-    var s = escapedLine;
-    // Inline code `...`
-    s = s.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
-    // Safe http/https links [text](https://...)
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_m, lbl, url) {
-      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer" class="md-link">' + lbl + "</a>";
+    var s = String(escapedLine == null ? "" : escapedLine).replace(/\x00/g, "");
+    var inlineCodes = [];
+    var inlineLinks = [];
+
+    // 1. Tokenize inline `code` first so ** and URLs inside code are never altered (#38)
+    s = s.replace(/`([^`]+)`/g, function (_m, codeBody) {
+      var idx = inlineCodes.length;
+      inlineCodes.push(codeBody);
+      return "\x00PVIC" + idx + "\x00";
     });
-    // Bold **...**
+
+    // 2. Tokenize safe http/https links before bold formatting so URLs with ** stay intact
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_m, lbl, url) {
+      var idx = inlineLinks.length;
+      var formattedLbl = lbl.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      inlineLinks.push(
+        '<a href="' + url + '" target="_blank" rel="noopener noreferrer" class="md-link">' + formattedLbl + "</a>"
+      );
+      return "\x00PVLK" + idx + "\x00";
+    });
+
+    // 3. Bold **...** outside inline code and URLs
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+    // 4. Restore links, then restore literal inline code spans
+    s = s.replace(/\x00PVLK(\d+)\x00/g, function (_m, n) {
+      return inlineLinks[Number(n)] || "";
+    });
+    s = s.replace(/\x00PVIC(\d+)\x00/g, function (_m, n) {
+      return '<code class="md-inline-code">' + (inlineCodes[Number(n)] || "") + "</code>";
+    });
     return s;
   }
 
@@ -2548,12 +2681,12 @@
     var inFence = false;
     var fenceLang = "";
     var fenceLines = [];
-    var inList = false;
+    var listTag = "";
 
     function closeList() {
-      if (inList) {
-        htmlParts.push("</ul>");
-        inList = false;
+      if (listTag) {
+        htmlParts.push("</" + listTag + ">");
+        listTag = "";
       }
     }
 
@@ -2644,13 +2777,30 @@
         continue;
       }
 
-      var liMatch = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
-      if (liMatch) {
-        if (!inList) {
-          htmlParts.push('<ul class="md-ul">');
-          inList = true;
+      var olMatch = line.match(/^\s*(\d+)\.\s+(.+)$/);
+      if (olMatch) {
+        if (listTag !== "ol") {
+          closeList();
+          var startNum = Number(olMatch[1]);
+          htmlParts.push(
+            startNum > 1
+              ? '<ol class="md-ol" start="' + startNum + '">'
+              : '<ol class="md-ol">'
+          );
+          listTag = "ol";
         }
-        htmlParts.push('<li dir="auto">' + formatInlineMarkdown(escHtml(liMatch[1])) + "</li>");
+        htmlParts.push('<li dir="auto">' + formatInlineMarkdown(escHtml(olMatch[2])) + "</li>");
+        continue;
+      }
+
+      var ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
+      if (ulMatch) {
+        if (listTag !== "ul") {
+          closeList();
+          htmlParts.push('<ul class="md-ul">');
+          listTag = "ul";
+        }
+        htmlParts.push('<li dir="auto">' + formatInlineMarkdown(escHtml(ulMatch[1])) + "</li>");
         continue;
       }
 
@@ -2714,12 +2864,15 @@
     slugify: slugify,
     escHtml: escHtml,
     clonePreserveUnknown: clonePreserveUnknown,
+    countTextDeltaChars: countTextDeltaChars,
     pushNoteHistory: pushNoteHistory,
+    recordNoteBaselineIfDue: recordNoteBaselineIfDue,
     diffLines: diffLines,
     getLiveSections: getLiveSections,
     getLiveProjectsFrom: getLiveProjectsFrom,
     getLiveNotes: getLiveNotes,
     getLiveItems: getLiveItems,
+    reorderBucketItemByStep: reorderBucketItemByStep,
     sortBucketItems: sortBucketItems,
     isUntouchedStarterProject: isUntouchedStarterProject,
     ensureFallbackSectionIntegrity: ensureFallbackSectionIntegrity,

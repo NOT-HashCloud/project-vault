@@ -51,15 +51,17 @@
     globalQuery: "",
     highlightItemId: "",
 
-    // Editor version & note-binding guard (#7, #8)
+    // Editor version & note-binding guard (#7, #8, #37)
     editorCtx: {
       projId: null,
       noteId: null,
       loadedContent: "",
       loadedUpdatedAt: 0,
+      baselineContent: "",
+      baselineUpdatedAt: 0,
       dirty: false
     },
-    lastHistorySnapAt: 0,
+    historyIdleTimer: null,
 
     // Auth, Owner & ETag Cloud Sync (#4, #12, #14, #17, #18)
     auth: null,
@@ -2134,13 +2136,47 @@
     previewEl.innerHTML = rendered.html;
   }
 
+  var NOTE_HISTORY_IDLE_MS = 20000;
+
+  function flushPendingNoteHistory() {
+    clearTimeout(state.historyIdleTimer);
+    state.historyIdleTimer = null;
+    if (!state.vault || !state.editorCtx.projId || !state.editorCtx.noteId) return;
+    var proj = state.vault.projects[state.editorCtx.projId];
+    var note = proj && proj.notes && proj.notes[state.editorCtx.noteId];
+    if (!proj || proj.deletedAt || !note || note.deletedAt) return;
+
+    var baseTxt =
+      typeof state.editorCtx.baselineContent === "string"
+        ? state.editorCtx.baselineContent
+        : state.editorCtx.loadedContent;
+    var baseTs = Number(state.editorCtx.baselineUpdatedAt || state.editorCtx.loadedUpdatedAt) || nowMs();
+    if (baseTxt && baseTxt !== note.content) {
+      if (Core.recordNoteBaselineIfDue(note, note.title, baseTxt, baseTs, nowMs())) {
+        state.editorCtx.baselineContent = note.content;
+        state.editorCtx.baselineUpdatedAt = Number(note.updatedAt) || nowMs();
+        schedulePersistAndSync(true);
+      }
+    }
+  }
+
+  function scheduleIdleNoteHistoryFlush() {
+    clearTimeout(state.historyIdleTimer);
+    state.historyIdleTimer = setTimeout(function () {
+      flushPendingNoteHistory();
+    }, NOTE_HISTORY_IDLE_MS);
+  }
+
   function renderDraftEditor() {
+    clearTimeout(state.historyIdleTimer);
+    state.historyIdleTimer = null;
     var proj = getActiveProject();
     var editor = byId("draft-editor");
     if (!proj || !editor) return;
     var activeSec = getActiveSectionObj(proj);
     var note = getActiveNote(proj);
     var contentStr = note ? note.content : "";
+    var noteTs = note ? Number(note.updatedAt) || 0 : 0;
     editor.value = contentStr;
     editor.placeholder = activeSec
       ? "Write drafts, file paths, checklists (- [ ] step), or ```code``` blocks for " + activeSec.name + "..."
@@ -2150,7 +2186,9 @@
       projId: proj.id,
       noteId: note ? note.id : null,
       loadedContent: contentStr,
-      loadedUpdatedAt: note ? Number(note.updatedAt) || 0 : 0,
+      loadedUpdatedAt: noteTs,
+      baselineContent: contentStr,
+      baselineUpdatedAt: noteTs,
       dirty: false
     };
 
@@ -2206,7 +2244,7 @@
         html +=
           '<div class="' +
           classes.join(" ") +
-          '" draggable="true" data-card-item-id="' +
+          '" data-card-item-id="' +
           escHtml(item.id) +
           '" data-card-bucket="' +
           bKey +
@@ -2244,9 +2282,25 @@
             escHtml(item.dueDate) +
             "</span>";
         }
-        if (badgesHtml) {
-          html += '<div class="card-badges">' + badgesHtml + "</div>";
+
+        var canMoveUp = j > 0 && Boolean(arr[j - 1].pinned) === Boolean(item.pinned);
+        var canMoveDown = j + 1 < arr.length && Boolean(arr[j + 1].pinned) === Boolean(item.pinned);
+        var orderToolsHtml = '<div class="card-order-tools">';
+        if (canMoveUp) {
+          orderToolsHtml +=
+            '<button type="button" class="btn btn-xs" title="Move up in column" data-action="reorder-item" data-item-id="' +
+            escHtml(item.id) +
+            '" data-dir="-1">&uarr;</button>';
         }
+        if (canMoveDown) {
+          orderToolsHtml +=
+            '<button type="button" class="btn btn-xs" title="Move down in column" data-action="reorder-item" data-item-id="' +
+            escHtml(item.id) +
+            '" data-dir="1">&darr;</button>';
+        }
+        orderToolsHtml +=
+          '<span class="card-drag-grip" draggable="true" title="Drag handle to move or reorder card">::</span></div>';
+        html += '<div class="card-top-bar"><div class="card-badges">' + badgesHtml + "</div>" + orderToolsHtml + "</div>";
 
         html += '<div class="item-title" dir="auto">' + escHtml(item.title) + "</div>";
         if (item.notes) {
@@ -2737,6 +2791,7 @@
       return;
     }
     if (action === "select-project") {
+      flushPendingNoteHistory();
       state.activeProjectId = btn.getAttribute("data-proj-id");
       state.activeSectionId = "all";
       state.activeNoteId = null;
@@ -2750,6 +2805,7 @@
       return;
     }
     if (action === "select-section") {
+      flushPendingNoteHistory();
       var nextSec = btn.getAttribute("data-sec-id") || "all";
       state.activeSectionId = nextSec;
       state.activeNoteId = null;
@@ -2794,6 +2850,7 @@
     }
 
     if (action === "open-note-history" && proj) {
+      flushPendingNoteHistory();
       var hNote = getActiveNote(proj);
       state.selectedHistoryIdx =
         hNote && Array.isArray(hNote.history) ? hNote.history.length - 1 : 0;
@@ -3091,6 +3148,7 @@
     }
 
     if (action === "select-note" && proj) {
+      flushPendingNoteHistory();
       state.activeNoteId = btn.getAttribute("data-note-id");
       renderNoteTabs();
       renderDraftEditor();
@@ -3327,6 +3385,16 @@
       proj.updatedAt = pStamp;
       renderBoard();
       schedulePersistAndSync(false);
+      return;
+    }
+    if (action === "reorder-item" && proj) {
+      var rId = btn.getAttribute("data-item-id");
+      var rDir = Number(btn.getAttribute("data-dir")) || 1;
+      var activeSecObj = getActiveSectionObj(proj);
+      if (Core.reorderBucketItemByStep(proj, rId, activeSecObj ? activeSecObj.id : "all", rDir, nowMs())) {
+        renderBoard();
+        schedulePersistAndSync(false);
+      }
       return;
     }
     if (action === "move-item" && proj) {
@@ -3933,7 +4001,9 @@
         e.preventDefault();
         return;
       }
-      var card = e.target.closest && e.target.closest(".item-card[data-card-item-id]");
+      var grip = e.target.closest && e.target.closest(".card-drag-grip");
+      if (!grip) return;
+      var card = grip.closest(".item-card[data-card-item-id]");
       if (!card) return;
       state.dragItemId = card.getAttribute("data-card-item-id") || "";
       card.classList.add("dragging");
@@ -3941,6 +4011,9 @@
         e.dataTransfer.effectAllowed = "move";
         try {
           e.dataTransfer.setData("text/plain", state.dragItemId);
+          if (typeof e.dataTransfer.setDragImage === "function") {
+            e.dataTransfer.setDragImage(card, 20, 16);
+          }
         } catch (err) {}
       }
     });
@@ -4057,8 +4130,10 @@
         if (!proj || !note) return;
         var lineIdx = Number(t.getAttribute("data-line"));
         var stamp = Core.nextStamp(Math.max(proj.updatedAt || 0, note.updatedAt || 0));
-        Core.pushNoteHistory(note, note.title, note.content, note.updatedAt);
+        var prevTxt = note.content;
+        var prevTs = note.updatedAt;
         note.content = Core.toggleMarkdownChecklistLine(note.content, lineIdx);
+        Core.recordNoteBaselineIfDue(note, note.title, prevTxt, prevTs, stamp);
         note.updatedAt = stamp;
         proj.updatedAt = stamp;
         renderDraftEditor();
@@ -4156,19 +4231,18 @@
           nStamp = nStamp + 1;
           renderNoteTabs();
           showToast("Note changed remotely \u2014 kept both versions");
-        } else if (
-          !state.editorCtx.dirty ||
-          Date.now() - state.lastHistorySnapAt > 45000
-        ) {
-          if (
-            Core.pushNoteHistory(
-              existingNote,
-              existingNote.title,
-              existingNote.content,
-              existingNote.updatedAt
-            )
-          ) {
-            state.lastHistorySnapAt = Date.now();
+        } else {
+          var histArr = Array.isArray(existingNote.history) ? existingNote.history : [];
+          var lastEntry = histArr.length > 0 ? histArr[histArr.length - 1] : null;
+          var sessionCold = !lastEntry || nowMs() - (Number(lastEntry.ts) || 0) >= 600000;
+          if (sessionCold && String(existingNote.content || "").trim()) {
+            var preTxt = existingNote.content;
+            var preTs = existingNote.updatedAt;
+            existingNote.content = draftEl.value;
+            if (Core.recordNoteBaselineIfDue(existingNote, existingNote.title, preTxt, preTs, nStamp)) {
+              state.editorCtx.baselineContent = draftEl.value;
+              state.editorCtx.baselineUpdatedAt = nStamp;
+            }
           }
         }
 
@@ -4180,7 +4254,11 @@
         state.editorCtx.loadedContent = draftEl.value;
         state.editorCtx.loadedUpdatedAt = nStamp;
         state.editorCtx.dirty = true;
+        scheduleIdleNoteHistoryFlush();
         schedulePersistAndSync(true);
+      });
+      draftEl.addEventListener("blur", function () {
+        flushPendingNoteHistory();
       });
     }
 
@@ -4375,16 +4453,16 @@
         return;
       }
 
-      var tag = (document.activeElement && document.activeElement.tagName) || "";
-      var inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-      if (!inField && e.altKey && !state.openModalId) {
-        var proj = getActiveProject();
-        if (!proj) return;
-
+      // FIX #41: Always block Browser Back/Forward on Alt+Left/Right and allow Alt+Arrows inside editor/inputs
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
           e.preventDefault();
+          if (state.openModalId) return;
+          var projSec = getActiveProject();
+          if (!projSec) return;
+          flushPendingNoteHistory();
           var secOrder = ["all"].concat(
-            Core.getLiveSections(proj).map(function (s) {
+            Core.getLiveSections(projSec).map(function (s) {
               return s.id;
             })
           );
@@ -4402,13 +4480,16 @@
           return;
         }
 
-        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        var tag = (document.activeElement && document.activeElement.tagName) || "";
+        if (tag !== "SELECT" && !state.openModalId && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
           e.preventDefault();
+          var projCur = getActiveProject();
           var projs = getLiveProjects();
-          if (projs.length <= 1) return;
+          if (!projCur || projs.length <= 1) return;
+          flushPendingNoteHistory();
           var pIdx = 0;
           for (var i = 0; i < projs.length; i++) {
-            if (projs[i].id === proj.id) pIdx = i;
+            if (projs[i].id === projCur.id) pIdx = i;
           }
           var nextP =
             (pIdx + (e.key === "ArrowDown" ? 1 : -1) + projs.length) % projs.length;
