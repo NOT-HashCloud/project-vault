@@ -12,6 +12,7 @@
   var STORE_NAME = "kv";
   var VAULT_KEY = "vault_state";
   var PRE_IMPORT_BACKUP_KEY = "pre_import_backup_v1";
+  var SYNC_META_IDB_PREFIX = "sync_meta_v1_";
 
   var LS_MIRROR_KEY = "pv_vault_mirror_v1";
   var LS_AUTH_KEY = "pv_google_auth_v1";
@@ -86,6 +87,8 @@
     pendingImportRaw: null,
     pendingImportPreview: null,
     pendingImportSelections: {},
+    importIncludeOlder: false,
+    pendingAccountDecision: null,
     dragItemId: "",
 
     // Security: App Lock & Cloud Encryption (r10)
@@ -674,6 +677,34 @@
     return DEFAULT_RELAY_URL;
   }
 
+  function sanitizeLoadedBaseNotes(rawBase) {
+    if (!rawBase || typeof rawBase !== "object") return { map: null, upgraded: false };
+    var clean = {};
+    var upgraded = false;
+    Object.keys(rawBase).forEach(function (k) {
+      var entry = rawBase[k];
+      if (!entry || typeof entry !== "object") return;
+      if (entry.hash) {
+        clean[k] = { hash: String(entry.hash), updatedAt: Number(entry.updatedAt) || 0 };
+      } else if (typeof entry.content === "string") {
+        clean[k] = { hash: Core.hashNoteText(entry.content), updatedAt: Number(entry.updatedAt) || 0 };
+        upgraded = true;
+      }
+    });
+    return { map: clean, upgraded: upgraded };
+  }
+
+  function applySyncMetaRecord(uidStr, rec) {
+    if (!rec || typeof rec !== "object") return;
+    state.lastSyncedEtag = rec.etag || null;
+    state.lastSyncedFingerprint = rec.fingerprint || "";
+    var cleaned = sanitizeLoadedBaseNotes(rec.baseNotes);
+    state.baseNotes = cleaned.map;
+    if (cleaned.upgraded && uidStr) {
+      saveSyncMetaForUid(uidStr);
+    }
+  }
+
   function loadSyncMetaForUid(uidStr) {
     state.lastSyncedEtag = null;
     state.lastSyncedFingerprint = "";
@@ -682,25 +713,28 @@
     try {
       var raw = window.localStorage.getItem(LS_SYNC_META_PREFIX + uidStr);
       if (raw) {
-        var m = JSON.parse(raw);
-        state.lastSyncedEtag = m.etag || null;
-        state.lastSyncedFingerprint = m.fingerprint || "";
-        state.baseNotes = m.baseNotes || null;
+        applySyncMetaRecord(uidStr, JSON.parse(raw));
       }
     } catch (e) {}
+    idbGet(SYNC_META_IDB_PREFIX + uidStr)
+      .then(function (idbRec) {
+        if (idbRec && state.auth && state.auth.uid === uidStr) {
+          applySyncMetaRecord(uidStr, idbRec);
+        }
+      })
+      .catch(function () {});
   }
 
   function saveSyncMetaForUid(uidStr) {
     if (!uidStr) return;
+    var payload = {
+      etag: state.lastSyncedEtag,
+      fingerprint: state.lastSyncedFingerprint,
+      baseNotes: sanitizeLoadedBaseNotes(state.baseNotes).map
+    };
+    idbSet(SYNC_META_IDB_PREFIX + uidStr, payload).catch(function () {});
     try {
-      window.localStorage.setItem(
-        LS_SYNC_META_PREFIX + uidStr,
-        JSON.stringify({
-          etag: state.lastSyncedEtag,
-          fingerprint: state.lastSyncedFingerprint,
-          baseNotes: state.baseNotes
-        })
-      );
+      window.localStorage.setItem(LS_SYNC_META_PREFIX + uidStr, JSON.stringify(payload));
     } catch (e) {}
   }
 
@@ -748,11 +782,11 @@
       var raw = window.localStorage.getItem(LS_OAUTH_PENDING_KEY);
       if (!raw) return false;
       var rec = JSON.parse(raw);
-      if (!rec || !rec.state || Date.now() > Number(rec.expiresAt)) {
+      if (Date.now() > Number(rec && rec.expiresAt)) {
         window.localStorage.removeItem(LS_OAUTH_PENDING_KEY);
         return false;
       }
-      if (rec.state !== cleanState) {
+      if (!Core.validateOAuthStateNonce(rec, cleanState, Date.now())) {
         return false;
       }
       window.localStorage.removeItem(LS_OAUTH_PENDING_KEY);
@@ -833,7 +867,9 @@
   }
 
   function completeLoginWithAccountGuard(session) {
-    if (state.vaultOwner && state.vaultOwner.uid === session.uid) {
+    var localHasEdits = hasAnyLocalUserEdits();
+    var decision = Core.evaluateAccountSwitchMode(state.vaultOwner, session, localHasEdits);
+    if (decision.mode === "same_owner") {
       saveAuthSession(session);
       closeAllModals(true);
       showToast("Signed in as " + session.email);
@@ -841,34 +877,47 @@
     }
 
     state.pendingAuthSession = session;
+    state.pendingAccountDecision = decision;
     var titleEl = byId("acct-confirm-title");
     var descEl = byId("acct-confirm-desc");
     var mergeBtn = byId("btn-acct-merge");
     var cloudBtn = byId("btn-acct-cloud-only");
+    var actionsWrap = byId("acct-confirm-actions");
 
-    if (state.vaultOwner && state.vaultOwner.uid !== session.uid) {
+    if (decision.mode === "different_owner") {
       if (titleEl) titleEl.textContent = "Different Google Account Detected";
       if (descEl) {
         descEl.textContent =
           "This local vault belongs to " +
           (state.vaultOwner.email || "another account") +
-          ". You just signed in as " +
+          ". You signed in as " +
           session.email +
-          ". Choose how to proceed so private data is not uploaded to the wrong account:";
+          ". Choose Use Only Cloud Copy (recommended) so private projects do not leak across accounts:";
       }
       if (cloudBtn) cloudBtn.textContent = "Switch & Use Only Cloud Copy of " + session.email;
       if (mergeBtn) mergeBtn.textContent = "Merge Local Vault Into " + session.email;
     } else {
       if (titleEl) titleEl.textContent = "Confirm Google Account Sync";
       if (descEl) {
-        descEl.textContent = hasAnyLocalUserEdits()
+        descEl.textContent = localHasEdits
           ? "Connect Google account " +
             session.email +
-            "? Confirm whether to merge and upload your current local vault to this account, or replace local data with this account's cloud copy."
+            "? Merge & Upload (recommended) keeps your offline edits. Load Cloud Copy saves an undoable backup before replacing local data."
           : "Connect Google account " + session.email + " and load your cloud vault?";
       }
-      if (cloudBtn) cloudBtn.textContent = "Load Cloud Copy From " + session.email;
       if (mergeBtn) mergeBtn.textContent = "Merge & Upload Local Vault to " + session.email;
+      if (cloudBtn) cloudBtn.textContent = "Load Cloud Copy From " + session.email;
+    }
+
+    var mergePrimary = decision.primaryAction === "merge";
+    if (mergeBtn) mergeBtn.classList.toggle("btn-accent", mergePrimary);
+    if (cloudBtn) cloudBtn.classList.toggle("btn-accent", !mergePrimary);
+    if (actionsWrap && mergeBtn && cloudBtn) {
+      if (mergePrimary) {
+        actionsWrap.insertBefore(mergeBtn, cloudBtn);
+      } else {
+        actionsWrap.insertBefore(cloudBtn, mergeBtn);
+      }
     }
 
     openModal("account-confirm-modal", true);
@@ -1015,7 +1064,7 @@
   }
 
   // ---------------- ETag Cloud Sync Engine (#14, #17, #18, Idea r10) ----------------
-  function syncWithCloud(showFeedback, cloudOnlyPull) {
+  function syncWithCloud(showFeedback, cloudOnlyPull, preserveLocalIfCloudEmpty) {
     var cfg = getFirebaseConfig();
     if (!cfg || !state.auth || !state.auth.uid || state.pendingAuthSession) {
       return Promise.resolve();
@@ -1078,6 +1127,13 @@
             .then(function (pulled) {
               if (pulled.remote && pulled.remote.projects) {
                 state.vault = Core.normalizeVault(pulled.remote);
+              } else if (preserveLocalIfCloudEmpty && hasAnyLocalUserEdits()) {
+                state.isSyncing = false;
+                state.syncError = null;
+                if (showFeedback) {
+                  showToast("Cloud was empty for " + state.auth.email + " \u2014 kept & uploaded local vault");
+                }
+                return syncWithCloud(false, false, false);
               } else {
                 state.vault = Core.createEmptyVault({ isAutoStarter: true });
               }
@@ -2433,12 +2489,20 @@
 
     var pv = state.pendingImportPreview;
     var s = pv.summary;
+    var delTotal = (s.deletedProjects || 0) + (s.deletedSections || 0) + (s.deletedNotes || 0) + (s.deletedItems || 0);
+    var secTotal = (s.newSections || 0) + (s.updatedSections || 0);
+    var olderHint =
+      !state.importIncludeOlder && (s.olderDiffSkipped || 0) > 0
+        ? " [" + s.olderDiffSkipped + " older backup version(s) hidden \u2014 tick Include older backup versions to recover]"
+        : "";
     sumEl.textContent =
       "Found " +
       pv.entries.length +
-      " new/changed entries (" +
+      " actionable entries (" +
       s.newProjects +
       " new projects, " +
+      secTotal +
+      " section changes, " +
       s.newNotes +
       " new notes, " +
       s.updatedNotes +
@@ -2446,9 +2510,12 @@
       s.newItems +
       " new tasks, " +
       s.updatedItems +
-      " updated tasks; " +
+      " updated tasks, " +
+      delTotal +
+      " deletions; " +
       s.unchangedSkipped +
-      " older/identical skipped).";
+      " skipped)." +
+      olderHint;
 
     if (pv.entries.length === 0) {
       listEl.innerHTML =
@@ -2594,20 +2661,27 @@
   }
 
   // ---------------- Import Preview Workflow (#15, Idea r3) ----------------
-  function openSelectiveImportFlow(parsedRaw) {
-    var preview = Core.buildImportPreview(state.vault, parsedRaw);
+  function openSelectiveImportFlow(parsedRaw, includeOlderFlag) {
+    var showOlder = Boolean(includeOlderFlag);
+    var preview = Core.buildImportPreview(state.vault, parsedRaw, nowMs(), { includeOlder: showOlder });
     if (!preview.ok) {
       showToast(preview.error);
       return;
     }
+    state.importIncludeOlder = showOlder;
+    var olderChk = byId("import-show-older-chk");
+    if (olderChk) olderChk.checked = showOlder;
     state.pendingImportRaw = parsedRaw;
     state.pendingImportPreview = preview;
     state.pendingImportSelections = {};
     for (var i = 0; i < preview.entries.length; i++) {
-      state.pendingImportSelections[preview.entries[i].key] = true;
+      var entry = preview.entries[i];
+      state.pendingImportSelections[entry.key] = entry.status !== "older";
     }
     renderImportPreviewModal();
-    openModal("import-preview-modal", true);
+    if (state.openModalId !== "import-preview-modal") {
+      openModal("import-preview-modal", true);
+    }
   }
 
   // ---------------- Action Router ----------------
@@ -3278,25 +3352,43 @@
     if (action === "acct-use-cloud") {
       if (!state.pendingAuthSession) return;
       var sCloud = state.pendingAuthSession;
+      var dec = state.pendingAccountDecision || Core.evaluateAccountSwitchMode(state.vaultOwner, sCloud, hasAnyLocalUserEdits());
+      if (dec.requireBackupBeforeCloudOnly) {
+        var okReplace = window.confirm(
+          "Replace your current local vault on this device with the cloud copy from " +
+            sCloud.email +
+            "? An undoable local backup will be saved first."
+        );
+        if (!okReplace) return;
+      }
+      var preCloudSnap = JSON.parse(JSON.stringify(state.vault));
       state.pendingAuthSession = null;
-      saveVaultOwner({ uid: sCloud.uid, email: sCloud.email });
-      saveAuthSession(sCloud);
-      closeAllModals(true);
-      syncWithCloud(true, true);
+      state.pendingAccountDecision = null;
+      idbSet(PRE_IMPORT_BACKUP_KEY, preCloudSnap)
+        .catch(function () {})
+        .then(function () {
+          if (dec.requireBackupBeforeCloudOnly) state.hasPreImportBackup = true;
+          saveVaultOwner({ uid: sCloud.uid, email: sCloud.email });
+          saveAuthSession(sCloud);
+          closeAllModals(true);
+          syncWithCloud(true, true, dec.preserveLocalIfCloudEmpty);
+        });
       return;
     }
     if (action === "acct-merge-both") {
       if (!state.pendingAuthSession) return;
       var sMerge = state.pendingAuthSession;
       state.pendingAuthSession = null;
+      state.pendingAccountDecision = null;
       saveVaultOwner({ uid: sMerge.uid, email: sMerge.email });
       saveAuthSession(sMerge);
       closeAllModals(true);
-      syncWithCloud(true, false);
+      syncWithCloud(true, false, true);
       return;
     }
     if (action === "acct-cancel") {
       state.pendingAuthSession = null;
+      state.pendingAccountDecision = null;
       closeAllModals(true);
       showToast("Sign-in cancelled");
       return;
@@ -3354,8 +3446,7 @@
         if (!window.confirm("Restore vault to the exact snapshot saved before your last import?")) {
           return;
         }
-        state.vault = Core.normalizeVault(snap);
-        state.vault.updatedAt = nowMs();
+        state.vault = Core.buildPreImportRollbackVault(state.vault, snap, nowMs());
         state.lastSyncedEtag = null;
         state.lastSyncedFingerprint = "";
         persistLocalImmediate();
@@ -3787,6 +3878,10 @@
         proj.updatedAt = stamp;
         renderDraftEditor();
         schedulePersistAndSync(false);
+        return;
+      }
+      if (t.id === "import-show-older-chk" && state.pendingImportRaw) {
+        openSelectiveImportFlow(state.pendingImportRaw, Boolean(t.checked));
         return;
       }
       var impKey = t.getAttribute("data-import-key");
@@ -4221,10 +4316,18 @@
       }),
       idbGet(PRE_IMPORT_BACKUP_KEY).catch(function () {
         return null;
-      })
+      }),
+      state.auth && state.auth.uid
+        ? idbGet(SYNC_META_IDB_PREFIX + state.auth.uid).catch(function () {
+            return null;
+          })
+        : Promise.resolve(null)
     ]).then(function (results) {
       var idbVault = results[0];
       state.hasPreImportBackup = Boolean(results[1] && results[1].projects);
+      if (results[2] && state.auth && state.auth.uid) {
+        applySyncMetaRecord(state.auth.uid, results[2]);
+      }
 
       if (idbVault && mirror) {
         state.vault = Core.mergeVaults(idbVault, mirror).merged;

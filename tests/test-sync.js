@@ -451,28 +451,196 @@ function encodeWordBase31(w) {
     );
   });
 
-  await test("#6 Public web/ files contain zero Windows user paths, Bluetooth MACs, or personal tokens", function () {
+  await test("#6 & #46 All git-tracked repo files contain zero Windows user paths, Bluetooth MACs, or personal tokens", function () {
+    var cp = require("child_process");
+    var repoRoot = path.join(__dirname, "..");
     var genericPatterns = [
       /[A-Za-z]:\\+Users\\+/i,
       /[A-Za-z]:\/+Users\/+/i,
       /\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/
     ];
     var blockedCodes = { 197: true, 783250: true, 148266544864: true };
-    var webDir = path.join(__dirname, "..", "web");
-
-    ["index.html", "section-presets.js", "vault-core.js", "app.js", "sw.js", "manifest.json"].forEach(function (fname) {
-      var full = path.join(webDir, fname);
-      if (!fs.existsSync(full)) return;
+    var tracked = cp
+      .execFileSync("git", ["ls-files"], { cwd: repoRoot, encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.ok(tracked.length >= 15, "Expected git ls-files to list tracked repository files");
+    tracked.forEach(function (rel) {
+      if (rel === "web/firebase-config.js" || /\.(ico|png|jpg|jpeg|webp|gif)$/i.test(rel)) return;
+      var full = path.join(repoRoot, rel);
+      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return;
       var txt = fs.readFileSync(full, "utf8");
       genericPatterns.forEach(function (re) {
-        assert.strictEqual(re.test(txt), false, "Forbidden path/MAC pattern in web/" + fname);
+        assert.strictEqual(re.test(txt), false, "Forbidden path/MAC pattern in " + rel);
       });
       var words = txt.match(/\b[A-Za-z]{2,8}\b/g) || [];
       for (var i = 0; i < words.length; i++) {
         var c = encodeWordBase31(words[i]);
-        assert.strictEqual(Boolean(blockedCodes[c]), false, "Forbidden personal token in web/" + fname);
+        assert.strictEqual(Boolean(blockedCodes[c]), false, "Forbidden personal token in " + rel);
       }
     });
+  });
+
+  await test("#4 OAuth 3-minute cryptographic state nonce validator rejects unsolicited, mismatched, and expired links", function () {
+    var pending = { state: "a1b2c3d4e5f60718293a4b5c6d7e8f90", expiresAt: T0 + 180000 };
+    assert.strictEqual(Core.validateOAuthStateNonce(null, pending.state, T0), false);
+    assert.strictEqual(Core.validateOAuthStateNonce(pending, "", T0), false);
+    assert.strictEqual(Core.validateOAuthStateNonce(pending, "wrong_nonce_value_1234567890", T0), false);
+    assert.strictEqual(Core.validateOAuthStateNonce(pending, pending.state, T0 + 180001), false);
+    assert.strictEqual(Core.validateOAuthStateNonce(pending, pending.state, T0 + 120000), true);
+  });
+
+  await test("#12 & #32 Account switch & first-login guard defaults to Merge with local edits and isolates second Google accounts", function () {
+    var same = Core.evaluateAccountSwitchMode({ uid: "u1", email: "a@test.io" }, { uid: "u1", email: "a@test.io" }, true);
+    assert.strictEqual(same.mode, "same_owner");
+
+    var firstWithEdits = Core.evaluateAccountSwitchMode(null, { uid: "u1", email: "a@test.io" }, true);
+    assert.strictEqual(firstWithEdits.mode, "first_link");
+    assert.strictEqual(firstWithEdits.primaryAction, "merge");
+    assert.strictEqual(firstWithEdits.requireBackupBeforeCloudOnly, true);
+    assert.strictEqual(firstWithEdits.preserveLocalIfCloudEmpty, true);
+
+    var secondAcct = Core.evaluateAccountSwitchMode({ uid: "u1", email: "a@test.io" }, { uid: "u2", email: "b@test.io" }, true);
+    assert.strictEqual(secondAcct.mode, "different_owner");
+    assert.strictEqual(secondAcct.primaryAction, "cloud_only");
+    assert.strictEqual(secondAcct.requireBackupBeforeCloudOnly, true);
+    assert.strictEqual(secondAcct.preserveLocalIfCloudEmpty, false);
+  });
+
+  await test("#31 Undo Last Import (buildPreImportRollbackVault) outranks synced cloud imports and tombstones added items", function () {
+    var snap = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Core App",
+          subtitle: "",
+          createdAt: T0 - 5000,
+          updatedAt: T0,
+          deletedAt: 0,
+          notes: {
+            n1: { id: "n1", title: "Spec", content: "Original spec", sectionId: "sec_general", createdAt: T0 - 4000, updatedAt: T0, deletedAt: 0 }
+          },
+          items: {
+            t1: { id: "t1", title: "Existing Task", bucket: "todo", notes: "", sectionId: "sec_general", createdAt: T0 - 3000, updatedAt: T0, deletedAt: 0 }
+          }
+        }
+      }
+    }, T0);
+
+    var postImport = JSON.parse(JSON.stringify(snap));
+    postImport.projects.p1.items.t1.bucket = "done";
+    postImport.projects.p1.items.t1.updatedAt = T0 + 2000;
+    postImport.projects.p1.items.t_bad = {
+      id: "t_bad", title: "Imported By Mistake", bucket: "todo", notes: "", sectionId: "sec_general",
+      createdAt: T0 + 2000, updatedAt: T0 + 2000, deletedAt: 0
+    };
+    postImport.projects.p_extra = Core.createStarterProject("Extra Imported Proj", "", { id: "p_extra", nowMs: T0 + 2000, isAutoStarter: false });
+    var syncedCloudCopy = JSON.parse(JSON.stringify(postImport));
+
+    var rolledBack = Core.buildPreImportRollbackVault(postImport, snap, T0 + 2500);
+    var afterCloudSync = Core.mergeVaults(rolledBack, syncedCloudCopy, { nowMs: T0 + 3000 }).merged;
+    assert.strictEqual(afterCloudSync.projects.p1.items.t1.bucket, "todo");
+    assert.ok(afterCloudSync.projects.p1.items.t_bad.deletedAt > 0, "Imported item must stay tombstoned after cloud sync");
+    assert.ok(afterCloudSync.projects.p_extra.deletedAt > 0, "Imported project must stay tombstoned after cloud sync");
+  });
+
+  await test("#33 Import Preview & Selective Import handle Priority/Pin/Due, section renames, tombstones & older backup recovery", function () {
+    var cur = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0 + 5000,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Tracker",
+          subtitle: "",
+          createdAt: T0,
+          updatedAt: T0 + 5000,
+          deletedAt: 0,
+          sections: {
+            sec_general: { id: "sec_general", name: "General", order: 10, createdAt: T0, updatedAt: T0, deletedAt: 0 }
+          },
+          notes: {
+            n_main: { id: "n_main", title: "Main", content: "Accidental overwrite today", sectionId: "sec_general", createdAt: T0, updatedAt: T0 + 5000, deletedAt: 0 },
+            n_junk: { id: "n_junk", title: "Conflict Junk", content: "Delete me", sectionId: "sec_general", createdAt: T0, updatedAt: T0 + 1000, deletedAt: 0 }
+          },
+          items: {
+            t1: { id: "t1", title: "Ship patch", bucket: "todo", notes: "", sectionId: "sec_general", priority: "", pinned: false, dueDate: "", createdAt: T0, updatedAt: T0 + 1000, deletedAt: 0 }
+          }
+        }
+      }
+    }, T0 + 5000);
+
+    var delta = JSON.parse(JSON.stringify(cur));
+    delta.projects.p1.sections.sec_general.name = "Core Tab";
+    delta.projects.p1.sections.sec_general.updatedAt = T0 + 6000;
+    delta.projects.p1.notes.n_junk.deletedAt = T0 + 6000;
+    delta.projects.p1.notes.n_junk.updatedAt = T0 + 6000;
+    delta.projects.p1.items.t1.priority = "crit";
+    delta.projects.p1.items.t1.pinned = true;
+    delta.projects.p1.items.t1.dueDate = "2027-01-15";
+    delta.projects.p1.items.t1.updatedAt = T0 + 6000;
+    delta.projects.p1.notes.n_main.content = "Good backup from yesterday";
+    delta.projects.p1.notes.n_main.updatedAt = T0 + 2000;
+
+    var pvDefault = Core.buildImportPreview(cur, delta, T0 + 6500, { includeOlder: false });
+    assert.strictEqual(pvDefault.summary.updatedSections, 1);
+    assert.strictEqual(pvDefault.summary.deletedNotes, 1);
+    assert.strictEqual(pvDefault.summary.updatedItems, 1);
+    assert.strictEqual(pvDefault.summary.olderDiffSkipped, 1);
+
+    var pvWithOlder = Core.buildImportPreview(cur, delta, T0 + 6500, { includeOlder: true });
+    assert.ok(pvWithOlder.entries.some(function (e) { return e.key === "note::p1::n_main" && e.status === "older"; }));
+
+    var sel = {
+      "sec::p1::sec_general": true,
+      "note::p1::n_junk": true,
+      "item::p1::t1": true,
+      "note::p1::n_main": true
+    };
+    var res = Core.applySelectiveImport(cur, delta, sel, { nowMs: T0 + 7000 });
+    assert.strictEqual(res.merged.projects.p1.sections.sec_general.name, "Core Tab");
+    assert.ok(res.merged.projects.p1.notes.n_junk.deletedAt > 0);
+    assert.strictEqual(res.merged.projects.p1.items.t1.priority, "crit");
+    assert.strictEqual(res.merged.projects.p1.items.t1.pinned, true);
+    assert.strictEqual(res.merged.projects.p1.items.t1.dueDate, "2027-01-15");
+    assert.strictEqual(res.merged.projects.p1.notes.n_main.content, "Good backup from yesterday");
+    assert.ok(res.merged.projects.p1.notes.n_main.updatedAt > T0 + 5000);
+  });
+
+  await test("#42 Hash-based baseNotes stores zero plaintext note content and prevents bogus Conflict Copies when baseNotes is null", function () {
+    var cloudV = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Notes App",
+          subtitle: "",
+          createdAt: T0 - 5000,
+          updatedAt: T0,
+          deletedAt: 0,
+          notes: {
+            n1: { id: "n1", title: "Draft", content: "Secret v1 text", sectionId: "sec_general", createdAt: T0 - 5000, updatedAt: T0 - 1000, deletedAt: 0 }
+          },
+          items: {}
+        }
+      }
+    }, T0);
+    var bMap = Core.extractNotesBaseMap(cloudV);
+    assert.strictEqual(typeof bMap["p1::n1"].hash, "string");
+    assert.strictEqual(bMap["p1::n1"].content, undefined, "baseNotes must not store raw plaintext note content");
+
+    var localEdited = JSON.parse(JSON.stringify(cloudV));
+    localEdited.projects.p1.notes.n1.content = "Secret v2 updated offline";
+    localEdited.projects.p1.notes.n1.updatedAt = T0 + 1000;
+
+    var firstSyncNoBase = Core.mergeVaults(localEdited, cloudV, { nowMs: T0 + 1500, baseNotes: null });
+    assert.strictEqual(firstSyncNoBase.conflicts.length, 0, "Must not spawn false Conflict Copy when baseNotes is null");
+    assert.strictEqual(Core.getLiveNotes(firstSyncNoBase.merged.projects.p1, "all").length, 1);
+    assert.strictEqual(firstSyncNoBase.merged.projects.p1.notes.n1.content, "Secret v2 updated offline");
+    assert.strictEqual(firstSyncNoBase.merged.projects.p1.notes.n1.history.length, 1);
   });
 
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");

@@ -1161,6 +1161,10 @@
       <div class="flex-between">
         <span class="muted-copy">A rollback snapshot of your current vault is saved automatically before merging.</span>
         <div class="flex-row">
+          <label class="pin-check-lbl">
+            <input type="checkbox" id="import-show-older-chk" />
+            <span>Include older backup versions</span>
+          </label>
           <button type="button" class="btn btn-sm" data-action="import-select-all">Select All</button>
           <button type="button" class="btn btn-sm" data-action="import-select-none">Select None</button>
         </div>
@@ -1180,9 +1184,9 @@
         <span id="acct-confirm-title">Confirm Google Account Sync</span>
       </div>
       <div id="acct-confirm-desc" class="soft-copy"></div>
-      <div class="flex-col">
-        <button type="button" class="btn btn-accent" id="btn-acct-cloud-only" data-action="acct-use-cloud">Use Only Cloud Copy for This Account</button>
-        <button type="button" class="btn" id="btn-acct-merge" data-action="acct-merge-both">Merge Local Vault With This Account</button>
+      <div class="flex-col" id="acct-confirm-actions">
+        <button type="button" class="btn btn-accent" id="btn-acct-merge" data-action="acct-merge-both">Merge Local Vault With This Account</button>
+        <button type="button" class="btn" id="btn-acct-cloud-only" data-action="acct-use-cloud">Use Only Cloud Copy for This Account</button>
         <button type="button" class="btn btn-danger" data-action="acct-cancel">Cancel Sign-In</button>
       </div>
     </div>

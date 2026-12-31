@@ -742,6 +742,82 @@
     return dedup;
   }
 
+  // FIX #42: Compact dual-32-bit hash for sync baseline (stores zero raw note text)
+  function hashNoteText(str) {
+    var s = String(str == null ? "" : str);
+    var h1 = 2166136261 >>> 0;
+    var h2 = 5381 >>> 0;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 16777619) >>> 0;
+      h2 = (Math.imul(h2, 33) ^ ch) >>> 0;
+    }
+    return "h_" + h1.toString(36) + "_" + h2.toString(36) + "_" + s.length;
+  }
+
+  function noteHistoryContainsContent(noteObj, targetTxt) {
+    if (!noteObj || !Array.isArray(noteObj.history)) return false;
+    for (var i = 0; i < noteObj.history.length; i++) {
+      var h = noteObj.history[i];
+      if (h && String(h.content || "") === targetTxt) return true;
+    }
+    return false;
+  }
+
+  function isNoteUneditedSinceCreate(noteObj) {
+    var u = Number(noteObj && noteObj.updatedAt) || 0;
+    var c = Number(noteObj && noteObj.createdAt) || 0;
+    return u > 0 && c > 0 && u <= c;
+  }
+
+  // FIX #4 & #46: Pure 3-minute cryptographic OAuth state nonce check
+  function validateOAuthStateNonce(pendingRec, incomingState, nowRef) {
+    if (!pendingRec || typeof pendingRec !== "object") return false;
+    var cleanIn = String(incomingState || "").trim();
+    var expected = String(pendingRec.state || "").trim();
+    var exp = Number(pendingRec.expiresAt) || 0;
+    var now = Number(nowRef) > 0 ? Number(nowRef) : Date.now();
+    if (!cleanIn || !expected || cleanIn.length < 16) return false;
+    if (now > exp) return false;
+    return cleanIn === expected;
+  }
+
+  // FIX #12 & #32: Pure account-link & account-switch safety policy
+  function evaluateAccountSwitchMode(vaultOwner, incomingSession, localHasEdits) {
+    if (!incomingSession || !incomingSession.uid) {
+      return {
+        mode: "invalid",
+        primaryAction: "cancel",
+        requireBackupBeforeCloudOnly: false,
+        preserveLocalIfCloudEmpty: false
+      };
+    }
+    var hasEdits = Boolean(localHasEdits);
+    if (vaultOwner && vaultOwner.uid && vaultOwner.uid === incomingSession.uid) {
+      return {
+        mode: "same_owner",
+        primaryAction: "merge",
+        requireBackupBeforeCloudOnly: false,
+        preserveLocalIfCloudEmpty: true
+      };
+    }
+    if (vaultOwner && vaultOwner.uid && vaultOwner.uid !== incomingSession.uid) {
+      return {
+        mode: "different_owner",
+        primaryAction: "cloud_only",
+        requireBackupBeforeCloudOnly: hasEdits,
+        preserveLocalIfCloudEmpty: false
+      };
+    }
+    return {
+      mode: "first_link",
+      primaryAction: hasEdits ? "merge" : "cloud_only",
+      requireBackupBeforeCloudOnly: hasEdits,
+      preserveLocalIfCloudEmpty: hasEdits
+    };
+  }
+
   function extractNotesBaseMap(vaultObj) {
     var map = {};
     if (!vaultObj || !vaultObj.projects) return map;
@@ -752,7 +828,7 @@
         var n = p.notes[nid];
         if (!n) return;
         map[pid + "::" + nid] = {
-          content: String(n.content || ""),
+          hash: hashNoteText(n.content),
           updatedAt: Number(n.updatedAt) || 0
         };
       });
@@ -832,22 +908,34 @@
           chosen.history = mergeNoteHistories(ln.history, rn.history, ref);
         }
 
-        // FIX #13: Detect divergent edits to the same note across two devices and preserve loser as Conflict Copy
+        // FIX #13 & #42: Hash-based 3-way divergence + history-ancestry guard (zero bogus conflict tabs)
         if (ln && rn && !ln.deletedAt && !rn.deletedAt) {
           var lTxt = String(ln.content || "");
           var rTxt = String(rn.content || "");
           if (lTxt.trim() !== "" && rTxt.trim() !== "" && lTxt !== rTxt) {
             var baseKey = pid + "::" + nid;
+            var rWinsPrelim = (Number(rn.updatedAt) || 0) > (Number(ln.updatedAt) || 0);
+            var prelimLoser = rWinsPrelim ? ln : rn;
+            var prelimWinner = rWinsPrelim ? rn : ln;
             var isDivergent = false;
-            if (baseNotes) {
+            if (
+              noteHistoryContainsContent(prelimWinner, String(prelimLoser.content || "")) ||
+              (isNoteUneditedSinceCreate(prelimLoser) &&
+                (Number(prelimWinner.updatedAt) || 0) > (Number(prelimLoser.updatedAt) || 0))
+            ) {
+              isDivergent = false;
+            } else if (baseNotes) {
               var bEntry = baseNotes[baseKey];
               if (bEntry) {
-                isDivergent = lTxt !== bEntry.content && rTxt !== bEntry.content;
+                var bHash = bEntry.hash || hashNoteText(bEntry.content || "");
+                isDivergent = hashNoteText(lTxt) !== bHash && hashNoteText(rTxt) !== bHash;
               } else {
                 isDivergent = true;
               }
             } else if (options.detectUntrackedNoteConflicts) {
               isDivergent = true;
+            } else {
+              pushNoteHistory(chosen, prelimLoser.title, prelimLoser.content, prelimLoser.updatedAt);
             }
 
             if (isDivergent) {
@@ -995,7 +1083,7 @@
         var mergeRes = mergeVaults(latestLocal, remoteData, {
           nowMs: mergeNow,
           baseNotes: params.baseNotes || null,
-          detectUntrackedNoteConflicts: Boolean(!params.baseNotes && remoteData && remoteData.projects)
+          detectUntrackedNoteConflicts: Boolean(params.detectUntrackedNoteConflicts)
         });
         var mergedVault = mergeRes.merged;
         var mergedFp = vaultContentFingerprint(mergedVault);
@@ -1202,32 +1290,224 @@
     return { ok: true, error: "" };
   }
 
-  function buildImportPreview(currentVault, rawIncoming, nowRef) {
+  function hasOwn(obj, key) {
+    return Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key));
+  }
+
+  var STD_PROJ_KEYS = { id: 1, name: 1, subtitle: 1, isStarter: 1, sections: 1, notes: 1, items: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
+  var STD_SEC_KEYS = { id: 1, name: 1, order: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
+  var STD_NOTE_KEYS = { id: 1, title: 1, content: 1, sectionId: 1, sectionManual: 1, history: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
+  var STD_ITEM_KEYS = { id: 1, title: 1, bucket: 1, notes: 1, sectionId: 1, sectionManual: 1, priority: 1, pinned: 1, dueDate: 1, order: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
+
+  function extraFieldsDiffer(rawIncEntity, curEntity, stdKeys) {
+    if (!rawIncEntity || typeof rawIncEntity !== "object") return false;
+    var keys = Object.keys(rawIncEntity);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (stdKeys[k] || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      if (JSON.stringify(rawIncEntity[k]) !== JSON.stringify(curEntity ? curEntity[k] : undefined)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findMaxVaultTimestamp(vaultObj, ref) {
+    var maxT = Number(ref) > 0 ? Number(ref) : trustedNowMs();
+    if (!vaultObj || typeof vaultObj !== "object") return maxT;
+    if ((Number(vaultObj.updatedAt) || 0) > maxT) maxT = Number(vaultObj.updatedAt);
+    Object.keys(vaultObj.projects || {}).forEach(function (pid) {
+      var p = vaultObj.projects[pid];
+      if (!p) return;
+      if ((Number(p.updatedAt) || 0) > maxT) maxT = Number(p.updatedAt);
+      if ((Number(p.deletedAt) || 0) > maxT) maxT = Number(p.deletedAt);
+      ["sections", "notes", "items"].forEach(function (mapName) {
+        var sub = p[mapName] || {};
+        Object.keys(sub).forEach(function (eid) {
+          var e = sub[eid];
+          if (!e) return;
+          if ((Number(e.updatedAt) || 0) > maxT) maxT = Number(e.updatedAt);
+          if ((Number(e.deletedAt) || 0) > maxT) maxT = Number(e.deletedAt);
+        });
+      });
+    });
+    return maxT;
+  }
+
+  // FIX #31: Build a cloud-sync-safe pre-import rollback vault that tombstones post-import additions
+  // and stamps all restored entities newer than what was uploaded to Firebase.
+  function buildPreImportRollbackVault(currentVault, snapshotVault, nowRef) {
+    var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
+    var cur = normalizeVault(currentVault, ref);
+    var snap = normalizeVault(snapshotVault, ref);
+    var stamp = Math.max(findMaxVaultTimestamp(cur, ref), findMaxVaultTimestamp(snap, ref));
+    function bump() {
+      stamp = nextStamp(stamp, ref);
+      return stamp;
+    }
+
+    var out = clonePreserveUnknown(snap);
+    out.projects = {};
+
+    Object.keys(snap.projects).forEach(function (pid) {
+      var sp = clonePreserveUnknown(snap.projects[pid]);
+      var cp = cur.projects[pid];
+      var pTs = bump();
+      sp.updatedAt = pTs;
+      if (sp.deletedAt) sp.deletedAt = pTs;
+
+      var outSecs = {};
+      Object.keys(sp.sections || {}).forEach(function (sid) {
+        var sCopy = clonePreserveUnknown(sp.sections[sid]);
+        var sTs = bump();
+        sCopy.updatedAt = sTs;
+        if (sCopy.deletedAt) sCopy.deletedAt = sTs;
+        outSecs[sid] = sCopy;
+      });
+      if (cp && cp.sections) {
+        Object.keys(cp.sections).forEach(function (sid) {
+          if (!outSecs[sid]) {
+            var delSec = clonePreserveUnknown(cp.sections[sid]);
+            var dsTs = bump();
+            delSec.deletedAt = dsTs;
+            delSec.updatedAt = dsTs;
+            outSecs[sid] = delSec;
+          }
+        });
+      }
+
+      var outNotes = {};
+      Object.keys(sp.notes || {}).forEach(function (nid) {
+        var nCopy = clonePreserveUnknown(sp.notes[nid]);
+        var nTs = bump();
+        nCopy.updatedAt = nTs;
+        if (nCopy.deletedAt) nCopy.deletedAt = nTs;
+        outNotes[nid] = nCopy;
+      });
+      if (cp && cp.notes) {
+        Object.keys(cp.notes).forEach(function (nid) {
+          if (!outNotes[nid]) {
+            var delNote = clonePreserveUnknown(cp.notes[nid]);
+            var dnTs = bump();
+            delNote.deletedAt = dnTs;
+            delNote.updatedAt = dnTs;
+            outNotes[nid] = delNote;
+          }
+        });
+      }
+
+      var outItems = {};
+      Object.keys(sp.items || {}).forEach(function (iid) {
+        var iCopy = clonePreserveUnknown(sp.items[iid]);
+        var iTs = bump();
+        iCopy.updatedAt = iTs;
+        if (iCopy.deletedAt) iCopy.deletedAt = iTs;
+        outItems[iid] = iCopy;
+      });
+      if (cp && cp.items) {
+        Object.keys(cp.items).forEach(function (iid) {
+          if (!outItems[iid]) {
+            var delIt = clonePreserveUnknown(cp.items[iid]);
+            var diTs = bump();
+            delIt.deletedAt = diTs;
+            delIt.updatedAt = diTs;
+            outItems[iid] = delIt;
+          }
+        });
+      }
+
+      sp.sections = outSecs;
+      sp.notes = outNotes;
+      sp.items = outItems;
+      sp.updatedAt = bump();
+      if (sp.deletedAt) sp.deletedAt = sp.updatedAt;
+      out.projects[pid] = sp;
+    });
+
+    Object.keys(cur.projects).forEach(function (pid) {
+      if (!out.projects[pid]) {
+        var delProj = clonePreserveUnknown(cur.projects[pid]);
+        var dpTs = bump();
+        delProj.deletedAt = dpTs;
+        delProj.updatedAt = dpTs;
+        out.projects[pid] = delProj;
+      }
+    });
+
+    out.updatedAt = bump();
+    return normalizeVault(out, out.updatedAt);
+  }
+
+  // FIX #33: Full-field, section-change, tombstone & older-backup selective preview
+  function buildImportPreview(currentVault, rawIncoming, nowRef, opts) {
     var check = validateImportPayload(rawIncoming);
     if (!check.ok) return check;
 
+    var options = opts || {};
+    var includeOlder = Boolean(options.includeOlder);
     var ref = Number(nowRef) > 0 ? Number(nowRef) : trustedNowMs();
     var cur = normalizeVault(currentVault, ref);
     var inc = sanitizeRawVault(rawIncoming, ref);
+    var rawProjectsMap = (rawIncoming && rawIncoming.projects) || {};
 
     var entries = [];
     var summary = {
       newProjects: 0,
       updatedProjects: 0,
+      deletedProjects: 0,
       newSections: 0,
+      updatedSections: 0,
+      deletedSections: 0,
       newNotes: 0,
       updatedNotes: 0,
+      deletedNotes: 0,
       newItems: 0,
       updatedItems: 0,
+      deletedItems: 0,
+      olderDiffSkipped: 0,
       unchangedSkipped: 0
     };
 
     Object.keys(inc.projects).forEach(function (pid) {
       var ip = inc.projects[pid];
-      if (!ip || typeof ip !== "object" || ip.deletedAt) return;
+      var rawProj = rawProjectsMap[pid] || {};
+      if (!ip || typeof ip !== "object") return;
       var cp = cur.projects[pid];
+      var ipTs = Math.max(Number(ip.updatedAt) || 0, Number(ip.deletedAt) || 0);
+      var cpTs = cp ? Math.max(Number(cp.updatedAt) || 0, Number(cp.deletedAt) || 0) : 0;
 
-      if (!cp || cp.deletedAt) {
+      if (ip.deletedAt) {
+        if (cp && !cp.deletedAt) {
+          if (ipTs > cpTs) {
+            summary.deletedProjects++;
+            entries.push({
+              key: "projdel::" + pid,
+              kind: "projdel",
+              status: "deleted",
+              projId: pid,
+              entityId: pid,
+              title: String(cp.name || ip.name || pid),
+              detail: "Delete project page"
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "projdel::" + pid,
+              kind: "projdel",
+              status: "older",
+              projId: pid,
+              entityId: pid,
+              title: String(cp.name || ip.name || pid),
+              detail: "Older deletion in backup"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
+        }
+        return;
+      }
+
+      if (!cp) {
         summary.newProjects++;
         var nCount = Object.keys(ip.notes || {}).filter(function (k) { return !ip.notes[k].deletedAt; }).length;
         var iCount = Object.keys(ip.items || {}).filter(function (k) { return !ip.items[k].deletedAt; }).length;
@@ -1243,27 +1523,108 @@
         return;
       }
 
-      if (
-        (Number(ip.updatedAt) || 0) > (Number(cp.updatedAt) || 0) &&
-        (String(ip.name || "") !== String(cp.name || "") || String(ip.subtitle || "") !== String(cp.subtitle || ""))
-      ) {
-        summary.updatedProjects++;
-        entries.push({
-          key: "projmeta::" + pid,
-          kind: "projmeta",
-          status: "updated",
-          projId: pid,
-          entityId: pid,
-          title: String(ip.name || cp.name),
-          detail: "Project title / subtitle updated"
-        });
+      if (cp.deletedAt) {
+        if (ipTs > cpTs) {
+          summary.newProjects++;
+          entries.push({
+            key: "proj::" + pid,
+            kind: "project",
+            status: "updated",
+            projId: pid,
+            entityId: pid,
+            title: String(ip.name || cp.name || pid),
+            detail: "Restore deleted project"
+          });
+        } else if (includeOlder) {
+          entries.push({
+            key: "proj::" + pid,
+            kind: "project",
+            status: "older",
+            projId: pid,
+            entityId: pid,
+            title: String(ip.name || cp.name || pid),
+            detail: "Restore deleted project from older backup"
+          });
+        } else {
+          summary.olderDiffSkipped++;
+          summary.unchangedSkipped++;
+        }
+        return;
       }
 
+      var projMetaDiff =
+        (hasOwn(rawProj, "name") && String(ip.name || "") !== String(cp.name || "")) ||
+        (hasOwn(rawProj, "subtitle") && String(ip.subtitle || "") !== String(cp.subtitle || "")) ||
+        extraFieldsDiffer(rawProj, cp, STD_PROJ_KEYS);
+      if (projMetaDiff) {
+        if (ipTs > cpTs) {
+          summary.updatedProjects++;
+          entries.push({
+            key: "projmeta::" + pid,
+            kind: "projmeta",
+            status: "updated",
+            projId: pid,
+            entityId: pid,
+            title: String(ip.name || cp.name),
+            detail: "Project title / subtitle updated"
+          });
+        } else if (includeOlder) {
+          entries.push({
+            key: "projmeta::" + pid,
+            kind: "projmeta",
+            status: "older",
+            projId: pid,
+            entityId: pid,
+            title: String(ip.name || cp.name),
+            detail: "Older project title / subtitle from backup"
+          });
+        } else {
+          summary.olderDiffSkipped++;
+          summary.unchangedSkipped++;
+        }
+      }
+
+      var rawSecsMap = (rawProj && rawProj.sections) || {};
       Object.keys(ip.sections || {}).forEach(function (sid) {
         var isec = ip.sections[sid];
-        if (!isec || isec.deletedAt) return;
+        var rawSec = rawSecsMap[sid] || {};
+        if (!isec) return;
         var csec = cp.sections && cp.sections[sid];
-        if (!csec || csec.deletedAt) {
+        var isTs = Math.max(Number(isec.updatedAt) || 0, Number(isec.deletedAt) || 0);
+        var csTs = csec ? Math.max(Number(csec.updatedAt) || 0, Number(csec.deletedAt) || 0) : 0;
+
+        if (isec.deletedAt) {
+          if (csec && !csec.deletedAt) {
+            if (isTs > csTs) {
+              summary.deletedSections++;
+              entries.push({
+                key: "sec::" + pid + "::" + sid,
+                kind: "section",
+                status: "deleted",
+                projId: pid,
+                entityId: sid,
+                title: cp.name + " / Section: " + String(csec.name || isec.name || sid),
+                detail: "Delete section"
+              });
+            } else if (includeOlder) {
+              entries.push({
+                key: "sec::" + pid + "::" + sid,
+                kind: "section",
+                status: "older",
+                projId: pid,
+                entityId: sid,
+                title: cp.name + " / Section: " + String(csec.name || isec.name || sid),
+                detail: "Older section deletion in backup"
+              });
+            } else {
+              summary.olderDiffSkipped++;
+              summary.unchangedSkipped++;
+            }
+          }
+          return;
+        }
+
+        if (!csec) {
           summary.newSections++;
           entries.push({
             key: "sec::" + pid + "::" + sid,
@@ -1274,14 +1635,114 @@
             title: cp.name + " / Section: " + String(isec.name || sid),
             detail: "New section"
           });
+          return;
+        }
+
+        if (csec.deletedAt) {
+          if (isTs > csTs) {
+            summary.updatedSections++;
+            entries.push({
+              key: "sec::" + pid + "::" + sid,
+              kind: "section",
+              status: "updated",
+              projId: pid,
+              entityId: sid,
+              title: cp.name + " / Section: " + String(isec.name || sid),
+              detail: "Restore deleted section"
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "sec::" + pid + "::" + sid,
+              kind: "section",
+              status: "older",
+              projId: pid,
+              entityId: sid,
+              title: cp.name + " / Section: " + String(isec.name || sid),
+              detail: "Restore deleted section from older backup"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
+          return;
+        }
+
+        var secDiff =
+          String(isec.name || "") !== String(csec.name || "") ||
+          (hasOwn(rawSec, "order") && Number(isec.order) !== Number(csec.order)) ||
+          extraFieldsDiffer(rawSec, csec, STD_SEC_KEYS);
+        if (secDiff) {
+          if (isTs > csTs) {
+            summary.updatedSections++;
+            entries.push({
+              key: "sec::" + pid + "::" + sid,
+              kind: "section",
+              status: "updated",
+              projId: pid,
+              entityId: sid,
+              title: cp.name + " / Section: " + String(isec.name || sid),
+              detail: "Section renamed / reordered"
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "sec::" + pid + "::" + sid,
+              kind: "section",
+              status: "older",
+              projId: pid,
+              entityId: sid,
+              title: cp.name + " / Section: " + String(isec.name || sid),
+              detail: "Older section name / order from backup"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
+        } else {
+          summary.unchangedSkipped++;
         }
       });
 
+      var rawNotesMap = (rawProj && rawProj.notes) || {};
       Object.keys(ip.notes || {}).forEach(function (nid) {
         var inote = ip.notes[nid];
-        if (!inote || inote.deletedAt) return;
+        var rawNote = rawNotesMap[nid] || {};
+        if (!inote) return;
         var cnote = cp.notes && cp.notes[nid];
-        if (!cnote || cnote.deletedAt) {
+        var inTs = Math.max(Number(inote.updatedAt) || 0, Number(inote.deletedAt) || 0);
+        var cnTs = cnote ? Math.max(Number(cnote.updatedAt) || 0, Number(cnote.deletedAt) || 0) : 0;
+
+        if (inote.deletedAt) {
+          if (cnote && !cnote.deletedAt) {
+            if (inTs > cnTs) {
+              summary.deletedNotes++;
+              entries.push({
+                key: "note::" + pid + "::" + nid,
+                kind: "note",
+                status: "deleted",
+                projId: pid,
+                entityId: nid,
+                title: cp.name + " / Note: " + String(cnote.title || inote.title || nid),
+                detail: "Delete note"
+              });
+            } else if (includeOlder) {
+              entries.push({
+                key: "note::" + pid + "::" + nid,
+                kind: "note",
+                status: "older",
+                projId: pid,
+                entityId: nid,
+                title: cp.name + " / Note: " + String(cnote.title || inote.title || nid),
+                detail: "Older note deletion in backup"
+              });
+            } else {
+              summary.olderDiffSkipped++;
+              summary.unchangedSkipped++;
+            }
+          }
+          return;
+        }
+
+        if (!cnote) {
           summary.newNotes++;
           entries.push({
             key: "note::" + pid + "::" + nid,
@@ -1292,32 +1753,116 @@
             title: cp.name + " / Note: " + String(inote.title || nid),
             detail: "New note (" + String(inote.content || "").length + " chars)"
           });
-        } else if (
-          (Number(inote.updatedAt) || 0) > (Number(cnote.updatedAt) || 0) &&
-          (String(inote.content || "") !== String(cnote.content || "") ||
-            String(inote.title || "") !== String(cnote.title || ""))
-        ) {
-          summary.updatedNotes++;
-          entries.push({
-            key: "note::" + pid + "::" + nid,
-            kind: "note",
-            status: "updated",
-            projId: pid,
-            entityId: nid,
-            title: cp.name + " / Note: " + String(inote.title || nid),
-            detail: "Updated note text"
-          });
+          return;
+        }
+
+        if (cnote.deletedAt) {
+          if (inTs > cnTs) {
+            summary.updatedNotes++;
+            entries.push({
+              key: "note::" + pid + "::" + nid,
+              kind: "note",
+              status: "updated",
+              projId: pid,
+              entityId: nid,
+              title: cp.name + " / Note: " + String(inote.title || nid),
+              detail: "Restore deleted note"
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "note::" + pid + "::" + nid,
+              kind: "note",
+              status: "older",
+              projId: pid,
+              entityId: nid,
+              title: cp.name + " / Note: " + String(inote.title || nid),
+              detail: "Restore deleted note from older backup"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
+          return;
+        }
+
+        var noteDiff =
+          String(inote.content || "") !== String(cnote.content || "") ||
+          String(inote.title || "") !== String(cnote.title || "") ||
+          (inote.sectionId && String(inote.sectionId) !== String(cnote.sectionId || "")) ||
+          extraFieldsDiffer(rawNote, cnote, STD_NOTE_KEYS);
+        if (noteDiff) {
+          if (inTs > cnTs) {
+            summary.updatedNotes++;
+            entries.push({
+              key: "note::" + pid + "::" + nid,
+              kind: "note",
+              status: "updated",
+              projId: pid,
+              entityId: nid,
+              title: cp.name + " / Note: " + String(inote.title || nid),
+              detail: "Updated note"
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "note::" + pid + "::" + nid,
+              kind: "note",
+              status: "older",
+              projId: pid,
+              entityId: nid,
+              title: cp.name + " / Note: " + String(inote.title || nid),
+              detail: "Older backup version (restores over newer local note)"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
         } else {
           summary.unchangedSkipped++;
         }
       });
 
+      var rawItemsMap = (rawProj && rawProj.items) || {};
       Object.keys(ip.items || {}).forEach(function (iid) {
         var iit = ip.items[iid];
-        if (!iit || iit.deletedAt) return;
+        var rawIt = rawItemsMap[iid] || {};
+        if (!iit) return;
         var cit = cp.items && cp.items[iid];
+        var iiTs = Math.max(Number(iit.updatedAt) || 0, Number(iit.deletedAt) || 0);
+        var ciTs = cit ? Math.max(Number(cit.updatedAt) || 0, Number(cit.deletedAt) || 0) : 0;
         var bLbl = BUCKET_LABELS[iit.bucket] || "Ideas";
-        if (!cit || cit.deletedAt) {
+
+        if (iit.deletedAt) {
+          if (cit && !cit.deletedAt) {
+            if (iiTs > ciTs) {
+              summary.deletedItems++;
+              entries.push({
+                key: "item::" + pid + "::" + iid,
+                kind: "item",
+                status: "deleted",
+                projId: pid,
+                entityId: iid,
+                title: cp.name + " / " + String(cit.title || iit.title || iid),
+                detail: "Delete task"
+              });
+            } else if (includeOlder) {
+              entries.push({
+                key: "item::" + pid + "::" + iid,
+                kind: "item",
+                status: "older",
+                projId: pid,
+                entityId: iid,
+                title: cp.name + " / " + String(cit.title || iit.title || iid),
+                detail: "Older task deletion in backup"
+              });
+            } else {
+              summary.olderDiffSkipped++;
+              summary.unchangedSkipped++;
+            }
+          }
+          return;
+        }
+
+        if (!cit) {
           summary.newItems++;
           entries.push({
             key: "item::" + pid + "::" + iid,
@@ -1328,27 +1873,80 @@
             title: cp.name + " / " + String(iit.title || iid),
             detail: "New task in " + bLbl
           });
-        } else if (
-          (Number(iit.updatedAt) || 0) > (Number(cit.updatedAt) || 0) &&
-          (String(iit.title || "") !== String(cit.title || "") ||
-            String(iit.bucket || "") !== String(cit.bucket || "") ||
-            String(iit.notes || "") !== String(cit.notes || "") ||
-            (iit.sectionId && String(iit.sectionId) !== String(cit.sectionId || "")))
-        ) {
-          summary.updatedItems++;
+          return;
+        }
+
+        if (cit.deletedAt) {
+          if (iiTs > ciTs) {
+            summary.updatedItems++;
+            entries.push({
+              key: "item::" + pid + "::" + iid,
+              kind: "item",
+              status: "updated",
+              projId: pid,
+              entityId: iid,
+              title: cp.name + " / " + String(iit.title || iid),
+              detail: "Restore deleted task in " + bLbl
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "item::" + pid + "::" + iid,
+              kind: "item",
+              status: "older",
+              projId: pid,
+              entityId: iid,
+              title: cp.name + " / " + String(iit.title || iid),
+              detail: "Restore deleted task from older backup"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
+          return;
+        }
+
+        var metaDiff =
+          (hasOwn(rawIt, "priority") && String(iit.priority || "") !== String(cit.priority || "")) ||
+          (hasOwn(rawIt, "pinned") && Boolean(iit.pinned) !== Boolean(cit.pinned)) ||
+          (hasOwn(rawIt, "dueDate") && String(iit.dueDate || "") !== String(cit.dueDate || "")) ||
+          (hasOwn(rawIt, "order") && normalizeOrderVal(iit.order) !== normalizeOrderVal(cit.order)) ||
+          extraFieldsDiffer(rawIt, cit, STD_ITEM_KEYS);
+        var coreDiff =
+          String(iit.title || "") !== String(cit.title || "") ||
+          String(iit.bucket || "") !== String(cit.bucket || "") ||
+          String(iit.notes || "") !== String(cit.notes || "") ||
+          (iit.sectionId && String(iit.sectionId) !== String(cit.sectionId || ""));
+
+        if (coreDiff || metaDiff) {
           var moveDesc =
             cit.bucket !== iit.bucket
               ? (BUCKET_LABELS[cit.bucket] || cit.bucket) + " -> " + bLbl
-              : "Updated in " + bLbl;
-          entries.push({
-            key: "item::" + pid + "::" + iid,
-            kind: "item",
-            status: "updated",
-            projId: pid,
-            entityId: iid,
-            title: cp.name + " / " + String(iit.title || iid),
-            detail: moveDesc
-          });
+              : (coreDiff ? "Updated in " + bLbl : "Priority / Pin / Due / Order updated");
+          if (iiTs > ciTs) {
+            summary.updatedItems++;
+            entries.push({
+              key: "item::" + pid + "::" + iid,
+              kind: "item",
+              status: "updated",
+              projId: pid,
+              entityId: iid,
+              title: cp.name + " / " + String(iit.title || iid),
+              detail: moveDesc
+            });
+          } else if (includeOlder) {
+            entries.push({
+              key: "item::" + pid + "::" + iid,
+              kind: "item",
+              status: "older",
+              projId: pid,
+              entityId: iid,
+              title: cp.name + " / " + String(iit.title || iid),
+              detail: "Older backup version (" + moveDesc + ")"
+            });
+          } else {
+            summary.olderDiffSkipped++;
+            summary.unchangedSkipped++;
+          }
         } else {
           summary.unchangedSkipped++;
         }
@@ -1371,18 +1969,39 @@
     var sel = selectedKeysMap || {};
     var inc = sanitizeRawVault(rawIncoming, ref);
     var cur = normalizeVault(currentVault, ref);
+    var rawProjectsMap = (rawIncoming && rawIncoming.projects) || {};
+    var stampFloor = Math.max(findMaxVaultTimestamp(cur, ref), ref);
+    function winStampOver(curEntity, incTs) {
+      var cMax = curEntity ? Math.max(Number(curEntity.updatedAt) || 0, Number(curEntity.deletedAt) || 0) : 0;
+      if ((Number(incTs) || 0) > cMax) return Number(incTs);
+      stampFloor = nextStamp(Math.max(stampFloor, cMax), ref);
+      return stampFloor;
+    }
 
     var filteredProjects = {};
     Object.keys(inc.projects).forEach(function (pid) {
       var ip = inc.projects[pid];
+      var rawProj = rawProjectsMap[pid] || {};
       if (!ip) return;
+      var cp = cur.projects[pid];
 
       if (sel["proj::" + pid]) {
-        filteredProjects[pid] = ip;
+        var ipCopy = clonePreserveUnknown(ip);
+        ipCopy.deletedAt = 0;
+        ipCopy.updatedAt = winStampOver(cp, ip.updatedAt);
+        filteredProjects[pid] = ipCopy;
         return;
       }
 
-      var cp = cur.projects[pid];
+      if (sel["projdel::" + pid] && cp) {
+        var delShell = clonePreserveUnknown(cp);
+        var delTs = winStampOver(cp, Math.max(Number(ip.deletedAt) || 0, Number(ip.updatedAt) || 0));
+        delShell.deletedAt = delTs;
+        delShell.updatedAt = delTs;
+        filteredProjects[pid] = delShell;
+        return;
+      }
+
       if (!cp) return;
 
       var pickedAny = false;
@@ -1392,59 +2011,97 @@
       pShell.items = {};
 
       if (sel["projmeta::" + pid]) {
-        pShell.name = ip.name;
-        pShell.subtitle = ip.subtitle;
-        pShell.updatedAt = ip.updatedAt;
+        Object.keys(rawProj).forEach(function (k) {
+          if (!STD_PROJ_KEYS[k] && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+            pShell[k] = rawProj[k];
+          }
+        });
+        if (hasOwn(rawProj, "name")) pShell.name = ip.name;
+        if (hasOwn(rawProj, "subtitle")) pShell.subtitle = ip.subtitle;
+        pShell.updatedAt = winStampOver(cp, ip.updatedAt);
         pickedAny = true;
       }
 
       Object.keys(ip.sections || {}).forEach(function (sid) {
         if (sel["sec::" + pid + "::" + sid]) {
-          pShell.sections[sid] = ip.sections[sid];
+          var sInc = clonePreserveUnknown(ip.sections[sid]);
+          var cSec = cp.sections && cp.sections[sid];
+          var sWin = winStampOver(cSec, Math.max(Number(sInc.updatedAt) || 0, Number(sInc.deletedAt) || 0));
+          sInc.updatedAt = sWin;
+          if (sInc.deletedAt) sInc.deletedAt = sWin;
+          pShell.sections[sid] = sInc;
           pickedAny = true;
         }
       });
 
       Object.keys(ip.notes || {}).forEach(function (nid) {
         if (sel["note::" + pid + "::" + nid]) {
-          pShell.notes[nid] = ip.notes[nid];
-          if (ip.notes[nid].sectionId && ip.sections && ip.sections[ip.notes[nid].sectionId]) {
-            pShell.sections[ip.notes[nid].sectionId] = ip.sections[ip.notes[nid].sectionId];
+          var nInc = clonePreserveUnknown(ip.notes[nid]);
+          var cNote = cp.notes && cp.notes[nid];
+          if (cNote && !nInc.deletedAt && String(cNote.content || "") !== String(nInc.content || "")) {
+            pushNoteHistory(nInc, cNote.title, cNote.content, cNote.updatedAt);
+          }
+          var nWin = winStampOver(cNote, Math.max(Number(nInc.updatedAt) || 0, Number(nInc.deletedAt) || 0));
+          nInc.updatedAt = nWin;
+          if (nInc.deletedAt) nInc.deletedAt = nWin;
+          pShell.notes[nid] = nInc;
+          if (nInc.sectionId && ip.sections && ip.sections[nInc.sectionId] && !pShell.sections[nInc.sectionId]) {
+            var depSecN = cp.sections && cp.sections[nInc.sectionId];
+            if (!depSecN || depSecN.deletedAt) {
+              pShell.sections[nInc.sectionId] = ip.sections[nInc.sectionId];
+            }
           }
           pickedAny = true;
         }
       });
 
+      var rawItemsMap = (rawProj && rawProj.items) || {};
       Object.keys(ip.items || {}).forEach(function (iid) {
         if (sel["item::" + pid + "::" + iid]) {
-          pShell.items[iid] = ip.items[iid];
-          if (ip.items[iid].sectionId && ip.sections && ip.sections[ip.items[iid].sectionId]) {
-            pShell.sections[ip.items[iid].sectionId] = ip.sections[ip.items[iid].sectionId];
+          var rawIt = rawItemsMap[iid] || {};
+          var iInc = clonePreserveUnknown(ip.items[iid]);
+          var cIt = cp.items && cp.items[iid];
+          if (cIt) {
+            if (!hasOwn(rawIt, "priority")) iInc.priority = cIt.priority || "";
+            if (!hasOwn(rawIt, "pinned")) iInc.pinned = Boolean(cIt.pinned);
+            if (!hasOwn(rawIt, "dueDate")) iInc.dueDate = cIt.dueDate || "";
+            if (!hasOwn(rawIt, "order")) iInc.order = normalizeOrderVal(cIt.order);
+          }
+          var iWin = winStampOver(cIt, Math.max(Number(iInc.updatedAt) || 0, Number(iInc.deletedAt) || 0));
+          iInc.updatedAt = iWin;
+          if (iInc.deletedAt) iInc.deletedAt = iWin;
+          pShell.items[iid] = iInc;
+          if (iInc.sectionId && ip.sections && ip.sections[iInc.sectionId] && !pShell.sections[iInc.sectionId]) {
+            var depSecI = cp.sections && cp.sections[iInc.sectionId];
+            if (!depSecI || depSecI.deletedAt) {
+              pShell.sections[iInc.sectionId] = ip.sections[iInc.sectionId];
+            }
           }
           pickedAny = true;
         }
       });
 
       if (pickedAny) {
-        pShell.updatedAt = Math.max(Number(pShell.updatedAt) || 0, Number(ip.updatedAt) || 0);
+        pShell.updatedAt = Math.max(Number(pShell.updatedAt) || 0, Number(ip.updatedAt) || 0, stampFloor);
         filteredProjects[pid] = pShell;
       }
     });
 
-    if (Object.keys(filteredProjects).length === 0) {
+    var selectedCount = Object.keys(sel).filter(function (k) { return Boolean(sel[k]); }).length;
+    if (Object.keys(filteredProjects).length === 0 || selectedCount === 0) {
       return { merged: cur, conflicts: [], importedCount: 0 };
     }
 
     var filteredVault = clonePreserveUnknown(inc);
     filteredVault.projects = filteredProjects;
     var res = mergeVaults(cur, filteredVault, {
-      nowMs: ref,
+      nowMs: Math.max(ref, stampFloor),
       baseNotes: options.baseNotes || null
     });
     return {
       merged: res.merged,
       conflicts: res.conflicts,
-      importedCount: Object.keys(sel).filter(function (k) { return Boolean(sel[k]); }).length
+      importedCount: selectedCount
     };
   }
 
@@ -1658,6 +2315,10 @@
     normalizeVault: normalizeVault,
     pickNewer: pickNewer,
     pickNewerWithSection: pickNewerWithSection,
+    hashNoteText: hashNoteText,
+    validateOAuthStateNonce: validateOAuthStateNonce,
+    evaluateAccountSwitchMode: evaluateAccountSwitchMode,
+    buildPreImportRollbackVault: buildPreImportRollbackVault,
     extractNotesBaseMap: extractNotesBaseMap,
     vaultContentFingerprint: vaultContentFingerprint,
     mergeVaults: mergeVaults,
