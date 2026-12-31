@@ -1030,6 +1030,44 @@
     return out;
   }
 
+  // FIX #40: Parse & sanitize Android cold-start/warm-start shared payload
+  function parsePendingSharePayload(rawInput) {
+    if (!rawInput) return null;
+    var obj = rawInput;
+    if (typeof rawInput === "string") {
+      var trimmed = rawInput.trim();
+      if (!trimmed) return null;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch (e) {
+        return null;
+      }
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    var title = String(obj.title || "").trim();
+    var text = String(obj.text || "").trim();
+    if (!title && !text) return null;
+    return { title: title, text: text };
+  }
+
+  // FIX #44: Select native Android BiometricPrompt vs. verified platform WebAuthn vs. hidden
+  function evaluateBiometricCapability(env) {
+    var e = env || {};
+    if (e.hasNativeBridge) {
+      return {
+        supported: Boolean(e.nativeCanAuth),
+        mode: e.nativeCanAuth ? "native_android" : "none"
+      };
+    }
+    if (e.isCapacitorApk) {
+      return { supported: false, mode: "none" };
+    }
+    if (e.hasWebAuthn && e.platformAuthAvailable) {
+      return { supported: true, mode: "webauthn" };
+    }
+    return { supported: false, mode: "none" };
+  }
+
   // FIX #43 & #46: Portable WebCrypto PBKDF2-SHA256 & AES-256-GCM helpers (Browser + Node 20+)
   function getWebCrypto() {
     var c = (typeof window !== "undefined" && window.crypto) || (typeof globalThis !== "undefined" && globalThis.crypto) || null;
@@ -2917,6 +2955,8 @@
     buildWatchedFileSig: buildWatchedFileSig,
     isWatchedFileSeen: isWatchedFileSeen,
     filterUnseenWatchMeta: filterUnseenWatchMeta,
+    parsePendingSharePayload: parsePendingSharePayload,
+    evaluateBiometricCapability: evaluateBiometricCapability,
     bytesToB64: bytesToB64,
     b64ToBytes: b64ToBytes,
     derivePbkdf2Bits: derivePbkdf2Bits,

@@ -93,9 +93,11 @@
     pendingAccountDecision: null,
     dragItemId: "",
 
-    // Security: App Lock & Cloud Encryption (r10, #34, #43)
+    // Security: App Lock & Cloud Encryption (r10, #34, #43, #44)
     isAppLocked: false,
     deferredBootPending: false,
+    biometricMode: "none",
+    biometricSupported: false,
     bgHiddenAt: 0,
     cloudEncryptionEnabled: false,
     cloudPassphrase: "",
@@ -1442,7 +1444,7 @@
       });
   }
 
-  // ---------------- Security: App Lock & Cloud Encryption (Idea r10, #34, #43) ----------------
+  // ---------------- Security: App Lock & Cloud Encryption (Idea r10, #34, #43, #44) ----------------
   function getAppLockConfig() {
     try {
       var raw = window.localStorage.getItem(LS_APP_LOCK_KEY);
@@ -1457,6 +1459,112 @@
       window.localStorage.setItem(LS_CLOUD_ENC_META_KEY, JSON.stringify({ enabled: Boolean(enabled) }));
     } catch (e) {}
   }
+
+  function getAndroidNativeBridge() {
+    var b = window.PVAndroidNative;
+    return b && typeof b === "object" ? b : null;
+  }
+
+  function updateBiometricButtonsUi() {
+    var cfg = getAppLockConfig();
+    var regBtn = byId("btn-reg-bio");
+    if (regBtn) {
+      regBtn.style.display = state.biometricSupported ? "inline-flex" : "none";
+    }
+    var unlockBtn = byId("btn-unlock-bio");
+    if (unlockBtn) {
+      var canUnlock =
+        state.biometricSupported &&
+        Boolean(
+          cfg &&
+            ((state.biometricMode === "native_android" && cfg.nativeBio) ||
+              (state.biometricMode === "webauthn" && cfg.credId))
+        );
+      unlockBtn.style.display = canUnlock ? "inline-flex" : "none";
+    }
+  }
+
+  function detectBiometricSupport() {
+    var bridge = getAndroidNativeBridge();
+    var hasNative = Boolean(bridge && typeof bridge.canUseBiometrics === "function");
+    if (hasNative) {
+      var canAuth = false;
+      try {
+        canAuth = Boolean(bridge.canUseBiometrics());
+      } catch (e) {}
+      var capN = Core.evaluateBiometricCapability({
+        isCapacitorApk: isCapacitorApk(),
+        hasNativeBridge: true,
+        nativeCanAuth: canAuth
+      });
+      state.biometricSupported = capN.supported;
+      state.biometricMode = capN.mode;
+      updateBiometricButtonsUi();
+      return;
+    }
+    if (isCapacitorApk()) {
+      state.biometricSupported = false;
+      state.biometricMode = "none";
+      updateBiometricButtonsUi();
+      return;
+    }
+    if (
+      window.PublicKeyCredential &&
+      typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === "function"
+    ) {
+      window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+        .then(function (avail) {
+          var capW = Core.evaluateBiometricCapability({
+            isCapacitorApk: false,
+            hasNativeBridge: false,
+            hasWebAuthn: true,
+            platformAuthAvailable: Boolean(avail)
+          });
+          state.biometricSupported = capW.supported;
+          state.biometricMode = capW.mode;
+          updateBiometricButtonsUi();
+          if (state.openModalId === "security-modal") renderSecurityModalStatus();
+        })
+        .catch(function () {
+          state.biometricSupported = false;
+          state.biometricMode = "none";
+          updateBiometricButtonsUi();
+        });
+      return;
+    }
+    state.biometricSupported = false;
+    state.biometricMode = "none";
+    updateBiometricButtonsUi();
+  }
+
+  window.__pvNativeBiometricResult = function (mode, ok, message) {
+    if (mode === "register") {
+      if (ok) {
+        var cfg = getAppLockConfig();
+        if (cfg && cfg.pinHash) {
+          cfg.nativeBio = true;
+          window.localStorage.setItem(LS_APP_LOCK_KEY, JSON.stringify(cfg));
+          renderSecurityModalStatus();
+          updateBiometricButtonsUi();
+          showToast("Fingerprint / Biometric unlock enabled");
+        }
+      } else {
+        showToast("Biometric setup cancelled: " + (message || "Unavailable"));
+      }
+      return;
+    }
+    if (mode === "unlock") {
+      if (ok) {
+        onAppUnlocked();
+      } else {
+        var msgEl = byId("lock-msg");
+        if (msgEl) {
+          msgEl.textContent = (message || "Biometric check cancelled") + " \u2014 use PIN";
+          msgEl.style.display = "block";
+        }
+      }
+    }
+  };
 
   function setWorkspaceInert(isLocked) {
     var layout = document.querySelector(".app-layout");
@@ -1496,14 +1604,11 @@
     if (side) side.classList.remove("open");
     setWorkspaceInert(true);
     var overlay = byId("lock-overlay");
-    var bioBtn = byId("btn-unlock-bio");
     var msgEl = byId("lock-msg");
     var pinInp = byId("lock-pin-inp");
     if (msgEl) msgEl.style.display = "none";
     if (pinInp) pinInp.value = "";
-    if (bioBtn) {
-      bioBtn.style.display = cfg.credId && window.PublicKeyCredential ? "inline-flex" : "none";
-    }
+    updateBiometricButtonsUi();
     if (overlay) overlay.classList.add("open");
     if (pinInp) setTimeout(function () { pinInp.focus(); }, 50);
   }
@@ -1526,6 +1631,7 @@
       registerOfflineServiceWorker();
       checkLatestGitHubRelease();
     }
+    pullPendingAndroidShare();
     if (state.auth && state.auth.uid) {
       syncWithCloud(false);
     }
@@ -1564,8 +1670,15 @@
       showToast("Set a fallback PIN first before enabling biometrics");
       return;
     }
-    if (!window.PublicKeyCredential || !navigator.credentials) {
-      showToast("Biometrics / Windows Hello not supported in this webview");
+    if (state.biometricMode === "native_android") {
+      var bridge = getAndroidNativeBridge();
+      if (bridge && typeof bridge.promptBiometric === "function") {
+        bridge.promptBiometric("Confirm fingerprint to enable ProjectVault unlock", "register");
+        return;
+      }
+    }
+    if (!state.biometricSupported || state.biometricMode !== "webauthn" || !navigator.credentials) {
+      showToast("Biometrics / Windows Hello not supported on this device");
       return;
     }
     var challenge = new Uint8Array(32);
@@ -1599,6 +1712,7 @@
         cfg.credId = bytesToB64(new Uint8Array(cred.rawId));
         window.localStorage.setItem(LS_APP_LOCK_KEY, JSON.stringify(cfg));
         renderSecurityModalStatus();
+        updateBiometricButtonsUi();
         showToast("Biometric unlock enabled");
       })
       .catch(function (err) {
@@ -1608,7 +1722,15 @@
 
   function unlockAppWithBiometric() {
     var cfg = getAppLockConfig();
-    if (!cfg || !cfg.credId || !navigator.credentials) return;
+    if (!cfg) return;
+    if (state.biometricMode === "native_android" && cfg.nativeBio) {
+      var bridge = getAndroidNativeBridge();
+      if (bridge && typeof bridge.promptBiometric === "function") {
+        bridge.promptBiometric("Unlock ProjectVault", "unlock");
+        return;
+      }
+    }
+    if (!cfg.credId || !navigator.credentials) return;
     var challenge = new Uint8Array(32);
     window.crypto.getRandomValues(challenge);
 
@@ -1644,10 +1766,12 @@
     var cfg = getAppLockConfig();
     var pinStat = byId("sec-pin-status");
     var cloudStat = byId("sec-cloud-status");
+    updateBiometricButtonsUi();
     if (pinStat) {
       if (cfg && cfg.pinHash) {
+        var bioOn = Boolean(cfg.nativeBio || cfg.credId);
         pinStat.textContent =
-          "Status: Active (PIN set" + (cfg.credId ? " + Biometrics enabled" : "") + ")";
+          "Status: Active (PIN set" + (bioOn ? " + Biometrics enabled" : "") + ")";
       } else {
         pinStat.textContent = "Status: Off";
       }
@@ -1827,7 +1951,30 @@
       : "Weekly private backup: Ready (keeps last 8 copies in AppData)";
   }
 
-  // ---------------- Android Share Receiver (Idea r11) ----------------
+  // ---------------- Android Share Receiver (Idea r11, Fix #40) ----------------
+  function pullPendingAndroidShare() {
+    if (state.isAppLocked || !state.vault) return;
+    var bridge = getAndroidNativeBridge();
+    if (bridge && typeof bridge.consumePendingShare === "function") {
+      try {
+        var raw = bridge.consumePendingShare();
+        var parsed = Core.parsePendingSharePayload(raw);
+        if (parsed) {
+          openQuickSharedIdea(parsed.title, parsed.text);
+          return;
+        }
+      } catch (e) {}
+    }
+    if (window.__PV_SHARED_PAYLOAD) {
+      var spInit = window.__PV_SHARED_PAYLOAD;
+      window.__PV_SHARED_PAYLOAD = null;
+      var pFallback = Core.parsePendingSharePayload(spInit);
+      if (pFallback) {
+        openQuickSharedIdea(pFallback.title, pFallback.text);
+      }
+    }
+  }
+
   function openQuickSharedIdea(sharedTitle, sharedBody) {
     var proj = getActiveProject();
     if (!proj) return;
@@ -3659,7 +3806,8 @@
           salt: bytesToB64(salt),
           iter: iter,
           pinHash: bytesToB64(bits),
-          credId: existing.credId || ""
+          credId: existing.credId || "",
+          nativeBio: Boolean(existing.nativeBio)
         };
         window.localStorage.setItem(LS_APP_LOCK_KEY, JSON.stringify(saved));
         byId("sec-pin-inp").value = "";
@@ -4592,16 +4740,13 @@
     }
 
     window.addEventListener("pv-android-share", function (ev) {
-      var d = (ev && ev.detail) || {};
-      openQuickSharedIdea(d.title || "", d.text || "");
+      if (state.isAppLocked) return;
+      var p = Core.parsePendingSharePayload((ev && ev.detail) || null);
+      if (p) openQuickSharedIdea(p.title, p.text);
     });
-    if (window.__PV_SHARED_PAYLOAD) {
-      var spInit = window.__PV_SHARED_PAYLOAD;
-      window.__PV_SHARED_PAYLOAD = null;
-      setTimeout(function () {
-        openQuickSharedIdea(spInit.title || "", spInit.text || "");
-      }, 250);
-    }
+    window.addEventListener("pv-android-share-ready", function () {
+      pullPendingAndroidShare();
+    });
 
     setInterval(function () {
       if (
@@ -4686,6 +4831,7 @@
 
       persistLocalImmediate();
       bindEvents();
+      detectBiometricSupport();
       checkAppLockOnBoot();
       if (state.isAppLocked) {
         state.deferredBootPending = true;
@@ -4693,6 +4839,7 @@
       }
       checkRelayAndShareParamsOnBoot();
       renderAll();
+      pullPendingAndroidShare();
       initDesktopAutomation();
       registerOfflineServiceWorker();
       checkLatestGitHubRelease();

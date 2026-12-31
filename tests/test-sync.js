@@ -944,5 +944,49 @@ function encodeWordBase31(w) {
     assert.strictEqual(overwrites, 2, "Every upload-artifact@v4 step must set overwrite: true for safe job re-runs");
   });
 
+  await test("#40 Android Share-to-ProjectVault uses buffered consumePendingShare handshake with zero 450ms race", function () {
+    assert.strictEqual(Core.parsePendingSharePayload(""), null);
+    assert.strictEqual(Core.parsePendingSharePayload("{bad json"), null);
+    assert.strictEqual(Core.parsePendingSharePayload({ title: "   ", text: "" }), null);
+    assert.deepStrictEqual(
+      Core.parsePendingSharePayload(JSON.stringify({ title: "  Bug Link  ", text: "https://example.com" })),
+      { title: "Bug Link", text: "https://example.com" }
+    );
+    var repoRoot = path.join(__dirname, "..");
+    var wf = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "deploy_web_and_apk.yml"), "utf8");
+    assert.ok(wf.indexOf("consumePendingShare()") >= 0, "MainActivity must expose consumePendingShare() pull bridge");
+    assert.ok(wf.indexOf("addJavascriptInterface(new NativeBridge(), \"PVAndroidNative\")") >= 0);
+    assert.strictEqual(wf.indexOf("postDelayed("), -1, "Must not use fragile 450ms postDelayed share injection");
+  });
+
+  await test("#44 Native Android BiometricPrompt bridge wired in APK build and unsupported WebViews hide Biometrics cleanly", function () {
+    assert.deepStrictEqual(
+      Core.evaluateBiometricCapability({ isCapacitorApk: true, hasNativeBridge: true, nativeCanAuth: true }),
+      { supported: true, mode: "native_android" }
+    );
+    assert.deepStrictEqual(
+      Core.evaluateBiometricCapability({ isCapacitorApk: true, hasNativeBridge: true, nativeCanAuth: false }),
+      { supported: false, mode: "none" }
+    );
+    assert.deepStrictEqual(
+      Core.evaluateBiometricCapability({ isCapacitorApk: true, hasNativeBridge: false, hasWebAuthn: true, platformAuthAvailable: true }),
+      { supported: false, mode: "none" }
+    );
+    assert.deepStrictEqual(
+      Core.evaluateBiometricCapability({ isCapacitorApk: false, hasNativeBridge: false, hasWebAuthn: true, platformAuthAvailable: true }),
+      { supported: true, mode: "webauthn" }
+    );
+    assert.deepStrictEqual(
+      Core.evaluateBiometricCapability({ isCapacitorApk: false, hasNativeBridge: false, hasWebAuthn: true, platformAuthAvailable: false }),
+      { supported: false, mode: "none" }
+    );
+    var repoRoot = path.join(__dirname, "..");
+    var wf = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "deploy_web_and_apk.yml"), "utf8");
+    assert.ok(wf.indexOf("androidx.biometric:biometric:1.1.0") >= 0, "Android build must include androidx.biometric:biometric:1.1.0");
+    assert.ok(wf.indexOf("android.permission.USE_BIOMETRIC") >= 0, "AndroidManifest must declare USE_BIOMETRIC");
+    assert.ok(wf.indexOf("canUseBiometrics()") >= 0 && wf.indexOf("promptBiometric(") >= 0);
+    assert.ok(wf.indexOf("BiometricPrompt.PromptInfo.Builder()") >= 0);
+  });
+
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
 })();
