@@ -114,6 +114,11 @@
     return document.getElementById(id);
   }
 
+  function closestEl(target, selector) {
+    var el = target && target.nodeType === 3 ? target.parentElement : target;
+    return el && el.closest ? el.closest(selector) : null;
+  }
+
   function escHtml(s) {
     return Core.escHtml(s);
   }
@@ -4001,9 +4006,9 @@
         e.preventDefault();
         return;
       }
-      var grip = e.target.closest && e.target.closest(".card-drag-grip");
+      var grip = closestEl(e.target, ".card-drag-grip");
       if (!grip) return;
-      var card = grip.closest(".item-card[data-card-item-id]");
+      var card = closestEl(grip, ".item-card[data-card-item-id]");
       if (!card) return;
       state.dragItemId = card.getAttribute("data-card-item-id") || "";
       card.classList.add("dragging");
@@ -4027,15 +4032,16 @@
 
     document.addEventListener("dragover", function (e) {
       if (!state.dragItemId) return;
-      var col = e.target.closest && e.target.closest(".bucket-col[data-drop-bucket]");
+      var col = closestEl(e.target, ".bucket-col[data-drop-bucket]");
       if (!col) return;
       e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       document.querySelectorAll(".bucket-col.drag-over").forEach(function (c) {
         if (c !== col) c.classList.remove("drag-over");
       });
       col.classList.add("drag-over");
 
-      var overCard = e.target.closest && e.target.closest(".item-card[data-card-item-id]");
+      var overCard = closestEl(e.target, ".item-card[data-card-item-id]");
       document.querySelectorAll(".item-card.drag-target").forEach(function (c) {
         if (c !== overCard) c.classList.remove("drag-target");
       });
@@ -4046,7 +4052,7 @@
 
     document.addEventListener("drop", function (e) {
       if (!state.dragItemId) return;
-      var col = e.target.closest && e.target.closest(".bucket-col[data-drop-bucket]");
+      var col = closestEl(e.target, ".bucket-col[data-drop-bucket]");
       if (!col) return;
       e.preventDefault();
 
@@ -4056,7 +4062,7 @@
       var destBucket = col.getAttribute("data-drop-bucket");
       if (Core.BUCKET_ORDER.indexOf(destBucket) === -1) return;
 
-      var overCard = e.target.closest && e.target.closest(".item-card[data-card-item-id]");
+      var overCard = closestEl(e.target, ".item-card[data-card-item-id]");
       var beforeId = overCard ? overCard.getAttribute("data-card-item-id") : "";
 
       var activeSec = getActiveSectionObj(proj);
@@ -4105,7 +4111,7 @@
     });
 
     document.addEventListener("click", function (e) {
-      var btn = e.target.closest && e.target.closest("[data-action]");
+      var btn = closestEl(e.target, "[data-action]");
       if (!btn) {
         if (
           e.target.classList &&

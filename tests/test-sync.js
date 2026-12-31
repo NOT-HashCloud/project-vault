@@ -866,5 +866,26 @@ function encodeWordBase31(w) {
     assert.ok(out.indexOf('<ul class="md-ul"><li dir="auto">Bullet item</li></ul>') >= 0);
   });
 
+  await test("#36 & r5 Tauri Windows config sets dragDropEnabled: false and UI stays CSP & Text-node drag-safe", function () {
+    var repoRoot = path.join(__dirname, "..");
+    var tauriCfg = JSON.parse(fs.readFileSync(path.join(repoRoot, "src-tauri", "tauri.conf.json"), "utf8"));
+    var wins = (tauriCfg && tauriCfg.app && tauriCfg.app.windows) || [];
+    assert.ok(wins.length >= 1, "Expected at least one Tauri window config");
+    wins.forEach(function (w) {
+      assert.strictEqual(
+        w.dragDropEnabled,
+        false,
+        "Tauri window must set dragDropEnabled: false so HTML5 drag-and-drop works on Windows WebView2"
+      );
+    });
+    ["web/index.html", "web/app.js"].forEach(function (rel) {
+      var txt = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      assert.strictEqual(/style\s*=\s*['\x22]/i.test(txt), false, "Forbidden inline style attribute in " + rel);
+    });
+    var appJs = fs.readFileSync(path.join(repoRoot, "web", "app.js"), "utf8");
+    assert.ok(appJs.indexOf('closestEl(e.target, ".card-drag-grip")') >= 0);
+    assert.ok(appJs.indexOf('closestEl(e.target, ".bucket-col[data-drop-bucket]")') >= 0);
+  });
+
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
 })();
