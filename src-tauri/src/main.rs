@@ -10,6 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -251,77 +252,129 @@ async fn pv_google_oauth_start(
   .map_err(|e| e.to_string())?
 }
 
-// FIX #22 & #24: Native Win32 Save-As dialog supporting full Unicode/Arabic filenames
-#[tauri::command]
-async fn pv_save_export_file(default_name: String, content: String) -> Result<String, String> {
-  tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-    let is_md = default_name.to_ascii_lowercase().ends_with(".md");
-    let filter_raw = if is_md {
-      "Markdown Files (*.md)\0*.md\0All Files (*.*)\0*.*\0\0"
+// FIX #39: Single-dialog atomic guard + main window HWND owner so Win32 dialogs stay modal on top
+static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct DialogGuard;
+
+impl DialogGuard {
+  fn try_acquire() -> Option<Self> {
+    if DIALOG_OPEN
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .is_ok()
+    {
+      Some(DialogGuard)
     } else {
-      "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
-    };
-    let filter_wide: Vec<u16> = filter_raw.encode_utf16().collect();
-    let def_ext = to_wide_null(if is_md { "md" } else { "json" });
-    let title = to_wide_null("Export From ProjectVault");
-
-    let mut file_buf = vec![0u16; 1024];
-    let clean_default: String = default_name
-      .chars()
-      .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-      .collect();
-    let init_wide: Vec<u16> = std::ffi::OsStr::new(&clean_default).encode_wide().collect();
-    let copy_len = init_wide.len().min(file_buf.len() - 1);
-    file_buf[..copy_len].copy_from_slice(&init_wide[..copy_len]);
-
-    let mut ofn = OpenFileNameW {
-      l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-      hwnd_owner: 0,
-      h_instance: 0,
-      lpstr_filter: filter_wide.as_ptr(),
-      lpstr_custom_filter: null_mut(),
-      n_max_cust_filter: 0,
-      n_filter_index: 1,
-      lpstr_file: file_buf.as_mut_ptr(),
-      n_max_file: file_buf.len() as u32,
-      lpstr_file_title: null_mut(),
-      n_max_file_title: 0,
-      lpstr_initial_dir: null(),
-      lpstr_title: title.as_ptr(),
-      flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
-      n_file_offset: 0,
-      n_file_extension: 0,
-      lpstr_def_ext: def_ext.as_ptr(),
-      l_cust_data: 0,
-      lpfn_hook: 0,
-      lp_template_name: null(),
-      pv_reserved: null_mut(),
-      dw_reserved: 0,
-      flags_ex: 0,
-    };
-
-    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
-    if ok == 0 {
-      return Ok(String::new());
+      None
     }
+  }
+}
 
-    let chosen_path = wide_buf_to_string(&file_buf);
-    if chosen_path.trim().is_empty() {
-      return Ok(String::new());
+impl Drop for DialogGuard {
+  fn drop(&mut self) {
+    DIALOG_OPEN.store(false, Ordering::SeqCst);
+  }
+}
+
+fn get_owner_hwnd(window: &tauri::WebviewWindow) -> isize {
+  window.hwnd().map(|h| h.0 as isize).unwrap_or(0)
+}
+
+// FIX #22, #24 & #39: Owned Win32 Save-As dialog supporting full Unicode/Arabic filenames
+#[tauri::command]
+async fn pv_save_export_file(
+  window: tauri::WebviewWindow,
+  default_name: String,
+  content: String,
+) -> Result<String, String> {
+  let Some(dialog_guard) = DialogGuard::try_acquire() else {
+    return Err("A file or folder dialog is already open.".into());
+  };
+  let owner_hwnd = get_owner_hwnd(&window);
+
+  tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let _keep_guard = dialog_guard;
+    unsafe {
+      let hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+      let should_uninit = hr >= 0;
+
+      let is_md = default_name.to_ascii_lowercase().ends_with(".md");
+      let filter_raw = if is_md {
+        "Markdown Files (*.md)\0*.md\0All Files (*.*)\0*.*\0\0"
+      } else {
+        "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+      };
+      let filter_wide: Vec<u16> = filter_raw.encode_utf16().collect();
+      let def_ext = to_wide_null(if is_md { "md" } else { "json" });
+      let title = to_wide_null("Export From ProjectVault");
+
+      let mut file_buf = vec![0u16; 1024];
+      let clean_default: String = default_name
+        .chars()
+        .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+      let init_wide: Vec<u16> = std::ffi::OsStr::new(&clean_default).encode_wide().collect();
+      let copy_len = init_wide.len().min(file_buf.len() - 1);
+      file_buf[..copy_len].copy_from_slice(&init_wide[..copy_len]);
+
+      let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner_hwnd,
+        h_instance: 0,
+        lpstr_filter: filter_wide.as_ptr(),
+        lpstr_custom_filter: null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: null(),
+        pv_reserved: null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+      };
+
+      let ok = GetSaveFileNameW(&mut ofn);
+      if should_uninit {
+        CoUninitialize();
+      }
+      if ok == 0 {
+        return Ok(String::new());
+      }
+
+      let chosen_path = wide_buf_to_string(&file_buf);
+      if chosen_path.trim().is_empty() {
+        return Ok(String::new());
+      }
+
+      fs::write(&chosen_path, content.as_bytes())
+        .map_err(|e| format!("Failed to save file: {}", e))?;
+      Ok(chosen_path)
     }
-
-    fs::write(&chosen_path, content.as_bytes())
-      .map_err(|e| format!("Failed to save file: {}", e))?;
-    Ok(chosen_path)
   })
   .await
   .map_err(|e| e.to_string())?
 }
 
-// Idea r4: Native folder picker for Watch Folder
+// Idea r4 & FIX #39: Owned native folder picker for Watch Folder
 #[tauri::command]
-async fn pv_pick_folder() -> Result<String, String> {
+async fn pv_pick_folder(window: tauri::WebviewWindow) -> Result<String, String> {
+  let Some(dialog_guard) = DialogGuard::try_acquire() else {
+    return Err("A file or folder dialog is already open.".into());
+  };
+  let owner_hwnd = get_owner_hwnd(&window);
+
   tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let _keep_guard = dialog_guard;
     unsafe {
       let hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
       let should_uninit = hr >= 0;
@@ -329,7 +382,7 @@ async fn pv_pick_folder() -> Result<String, String> {
       let mut display_buf = vec![0u16; 260];
       let title = to_wide_null("Select Folder to Watch for ProjectVault JSON Updates");
       let mut bi = BrowseInfoW {
-        hwnd_owner: 0,
+        hwnd_owner: owner_hwnd,
         pidl_root: null(),
         psz_display_name: display_buf.as_mut_ptr(),
         lpsz_title: title.as_ptr(),
@@ -359,34 +412,36 @@ async fn pv_pick_folder() -> Result<String, String> {
   .map_err(|e| e.to_string())?
 }
 
-// Idea r4: Scan watched folder for candidate ProjectVault JSON updates
+// Idea r4 & FIX #45: Metadata-only Watch Folder scan (zero multi-MB file reads during 45s polling)
+const WATCH_SKIP_NAMES: [&str; 6] = [
+  "package.json",
+  "package-lock.json",
+  "capacitor.config.json",
+  "tauri.conf.json",
+  "manifest.json",
+  "tsconfig.json",
+];
+const MAX_WATCH_JSON_BYTES: u64 = 15 * 1024 * 1024;
+
 #[derive(Serialize)]
-struct WatchedJsonFile {
+struct WatchedJsonMeta {
   name: String,
   path: String,
   #[serde(rename = "modifiedMs")]
   modified_ms: u64,
-  content: String,
+  #[serde(rename = "sizeBytes")]
+  size_bytes: u64,
 }
 
 #[tauri::command]
-async fn pv_scan_watch_folder(folder: String) -> Result<Vec<WatchedJsonFile>, String> {
-  tauri::async_runtime::spawn_blocking(move || -> Result<Vec<WatchedJsonFile>, String> {
+async fn pv_scan_watch_folder(folder: String) -> Result<Vec<WatchedJsonMeta>, String> {
+  tauri::async_runtime::spawn_blocking(move || -> Result<Vec<WatchedJsonMeta>, String> {
     let dir = Path::new(folder.trim());
     if !dir.is_dir() {
       return Err("Watched folder does not exist.".into());
     }
 
-    let skip_names = [
-      "package.json",
-      "package-lock.json",
-      "capacitor.config.json",
-      "tauri.conf.json",
-      "manifest.json",
-      "tsconfig.json",
-    ];
-
-    let mut out: Vec<WatchedJsonFile> = Vec::new();
+    let mut out: Vec<WatchedJsonMeta> = Vec::new();
     let entries = fs::read_dir(dir).map_err(|e| format!("Cannot read folder: {}", e))?;
 
     for entry_res in entries {
@@ -399,11 +454,12 @@ async fn pv_scan_watch_folder(folder: String) -> Result<Vec<WatchedJsonFile>, St
         continue;
       };
       let lower = fname.to_ascii_lowercase();
-      if !lower.ends_with(".json") || skip_names.contains(&lower.as_str()) {
+      if !lower.ends_with(".json") || WATCH_SKIP_NAMES.contains(&lower.as_str()) {
         continue;
       }
       let Ok(meta) = entry.metadata() else { continue };
-      if meta.len() == 0 || meta.len() > 15 * 1024 * 1024 {
+      let len = meta.len();
+      if len == 0 || len > MAX_WATCH_JSON_BYTES {
         continue;
       }
       let mod_ms = meta
@@ -413,24 +469,50 @@ async fn pv_scan_watch_folder(folder: String) -> Result<Vec<WatchedJsonFile>, St
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-      let Ok(txt) = fs::read_to_string(&path) else {
-        continue;
-      };
-      if !txt.contains("\"projects\"") {
-        continue;
-      }
-
-      out.push(WatchedJsonFile {
+      out.push(WatchedJsonMeta {
         name: fname.to_string(),
         path: path.to_string_lossy().into_owned(),
         modified_ms: mod_ms,
-        content: txt,
+        size_bytes: len,
       });
     }
 
     out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-    out.truncate(20);
+    out.truncate(50);
     Ok(out)
+  })
+  .await
+  .map_err(|e| e.to_string())?
+}
+
+// FIX #45: Path-confined on-demand JSON reader called ONLY for unseen file signatures
+#[tauri::command]
+async fn pv_read_watched_file(folder: String, file_path: String) -> Result<String, String> {
+  tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let canon_dir = fs::canonicalize(folder.trim())
+      .map_err(|e| format!("Watched folder inaccessible: {}", e))?;
+    if !canon_dir.is_dir() {
+      return Err("Watched folder is not a directory.".into());
+    }
+    let canon_file = fs::canonicalize(file_path.trim())
+      .map_err(|e| format!("Watched file inaccessible: {}", e))?;
+    if !canon_file.is_file() || canon_file.parent() != Some(canon_dir.as_path()) {
+      return Err("Blocked file read outside watched folder.".into());
+    }
+    let Some(fname) = canon_file.file_name().and_then(|n| n.to_str()) else {
+      return Err("Invalid watched filename.".into());
+    };
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".json") || WATCH_SKIP_NAMES.contains(&lower.as_str()) {
+      return Err("Unsupported watched file type.".into());
+    }
+    let meta = fs::metadata(&canon_file)
+      .map_err(|e| format!("Cannot inspect watched file: {}", e))?;
+    if meta.len() == 0 || meta.len() > MAX_WATCH_JSON_BYTES {
+      return Err("Watched file is empty or exceeds 15 MB limit.".into());
+    }
+    fs::read_to_string(&canon_file)
+      .map_err(|e| format!("Failed reading watched JSON: {}", e))
   })
   .await
   .map_err(|e| e.to_string())?
@@ -498,6 +580,7 @@ fn main() {
       pv_save_export_file,
       pv_pick_folder,
       pv_scan_watch_folder,
+      pv_read_watched_file,
       pv_write_weekly_backup
     ])
     .run(tauri::generate_context!())

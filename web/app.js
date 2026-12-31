@@ -105,8 +105,9 @@
     forceCloudFormatPut: false,
     lastEncryptedCloudSample: null,
 
-    // Desktop Automation (r4, r9)
+    // Desktop Automation (r4, r9, #45)
     watchFolderPath: "",
+    isPollingWatchFolder: false,
     pendingWatchedFile: null
   };
 
@@ -376,6 +377,10 @@
         })
         .catch(function (err) {
           var errTxt = String(err || "");
+          if (errTxt.toLowerCase().indexOf("already open") >= 0) {
+            showToast("Finish or close the open file window first");
+            return;
+          }
           if (errTxt.toLowerCase().indexOf("cancel") >= 0) return;
           browserBlobDownload(contentStr, filename, mimeType);
           showToast("Exported " + labelForToast);
@@ -1701,51 +1706,85 @@
 
   function pollWatchedFolder(manualFeedback) {
     var inv = getTauriInvoke();
-    if (!inv || !state.watchFolderPath) return;
-    inv("pv_scan_watch_folder", { folder: state.watchFolderPath })
-      .then(function (files) {
-        if (!Array.isArray(files) || files.length === 0) {
+    var activeFolder = String(state.watchFolderPath || "").trim();
+    if (!inv || !activeFolder) return;
+    if (state.isPollingWatchFolder) {
+      if (manualFeedback) showToast("Watch folder scan already in progress...");
+      return;
+    }
+    state.isPollingWatchFolder = true;
+
+    inv("pv_scan_watch_folder", { folder: activeFolder })
+      .then(function (filesMeta) {
+        if (!Array.isArray(filesMeta) || filesMeta.length === 0) {
+          state.isPollingWatchFolder = false;
           if (manualFeedback) showToast("No JSON files found in watch folder");
           return;
         }
-        var seen = getWatchSeenMap();
-        for (var i = 0; i < files.length; i++) {
-          var f = files[i];
-          var sig = f.path + "::" + f.modifiedMs;
-          if (seen[sig]) continue;
-          try {
-            var parsed = JSON.parse(f.content);
-            var preview = Core.buildImportPreview(state.vault, parsed);
-            if (preview.ok && preview.entries.length > 0) {
-              state.pendingWatchedFile = {
-                name: f.name,
-                path: f.path,
-                sig: sig,
-                parsed: parsed,
-                preview: preview
-              };
-              var banner = byId("watch-folder-banner");
-              var msg = byId("watch-folder-msg");
-              if (msg) {
-                msg.textContent =
-                  "New update file in watch folder: " +
-                  f.name +
-                  " (" +
-                  preview.entries.length +
-                  " new/updated entries)";
-              }
-              if (banner) banner.style.display = "flex";
-              return;
-            } else {
-              markWatchedFileSeen(sig);
-            }
-          } catch (e) {
-            markWatchedFileSeen(sig);
-          }
+        var unseen = Core.filterUnseenWatchMeta(filesMeta, getWatchSeenMap());
+        if (unseen.length === 0) {
+          state.isPollingWatchFolder = false;
+          if (manualFeedback) showToast("Watch folder checked \u2014 no new updates");
+          return;
         }
-        if (manualFeedback) showToast("Watch folder checked \u2014 no new updates");
+
+        function inspectNext(idx) {
+          if (idx >= unseen.length) {
+            state.isPollingWatchFolder = false;
+            if (manualFeedback) showToast("Watch folder checked \u2014 no new updates");
+            return;
+          }
+          var meta = unseen[idx];
+          var sig = Core.buildWatchedFileSig(meta);
+          var readPromise =
+            typeof meta.content === "string"
+              ? Promise.resolve(meta.content)
+              : inv("pv_read_watched_file", { folder: activeFolder, filePath: meta.path });
+
+          return readPromise
+            .then(function (rawText) {
+              var txt = String(rawText || "");
+              if (txt.indexOf('"projects"') === -1) {
+                markWatchedFileSeen(sig);
+                return inspectNext(idx + 1);
+              }
+              var parsed = JSON.parse(txt);
+              var preview = Core.buildImportPreview(state.vault, parsed);
+              if (preview.ok && preview.entries.length > 0) {
+                state.pendingWatchedFile = {
+                  name: meta.name,
+                  path: meta.path,
+                  sig: sig,
+                  parsed: parsed,
+                  preview: preview
+                };
+                var banner = byId("watch-folder-banner");
+                var msg = byId("watch-folder-msg");
+                if (msg) {
+                  msg.textContent =
+                    "New update file in watch folder: " +
+                    meta.name +
+                    " (" +
+                    preview.entries.length +
+                    " new/updated entries)";
+                }
+                if (banner) banner.style.display = "flex";
+                state.isPollingWatchFolder = false;
+                return;
+              }
+              markWatchedFileSeen(sig);
+              return inspectNext(idx + 1);
+            })
+            .catch(function () {
+              markWatchedFileSeen(sig);
+              return inspectNext(idx + 1);
+            });
+        }
+
+        return inspectNext(0);
       })
       .catch(function (err) {
+        state.isPollingWatchFolder = false;
         if (manualFeedback) showToast("Watch folder check: " + err);
       });
   }

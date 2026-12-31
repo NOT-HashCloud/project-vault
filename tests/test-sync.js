@@ -887,5 +887,62 @@ function encodeWordBase31(w) {
     assert.ok(appJs.indexOf('closestEl(e.target, ".bucket-col[data-drop-bucket]")') >= 0);
   });
 
+  await test("#39 & #45 Win32 dialogs bind owner HWND with DialogGuard, and Watch Folder skips file reads for seen metadata", function () {
+    var repoRoot = path.join(__dirname, "..");
+    var rustMain = fs.readFileSync(path.join(repoRoot, "src-tauri", "src", "main.rs"), "utf8");
+    assert.strictEqual(rustMain.indexOf("hwnd_owner: 0"), -1, "Win32 dialogs must not pass unowned hwnd_owner: 0");
+    assert.strictEqual((rustMain.match(/hwnd_owner:\s*owner_hwnd/g) || []).length, 2, "Both Save-As and Browse-Folder must bind owner_hwnd");
+    assert.ok(rustMain.indexOf("DialogGuard::try_acquire()") >= 0, "Win32 dialogs must guard against duplicate concurrent windows");
+
+    var scanStart = rustMain.indexOf("async fn pv_scan_watch_folder");
+    var readStart = rustMain.indexOf("async fn pv_read_watched_file");
+    assert.ok(scanStart > 0 && readStart > scanStart, "Expected both pv_scan_watch_folder and pv_read_watched_file commands");
+    var scanBody = rustMain.slice(scanStart, readStart);
+    assert.strictEqual(scanBody.indexOf("read_to_string"), -1, "pv_scan_watch_folder must return metadata only without reading file contents");
+    assert.ok(rustMain.slice(readStart).indexOf("canon_file.parent() != Some(canon_dir.as_path())") >= 0, "pv_read_watched_file must confine reads to watched folder");
+
+    var metaList = [
+      { name: "delta_a.json", path: "/watch/delta_a.json", modifiedMs: 1000, sizeBytes: 4096 },
+      { name: "delta_b.json", path: "/watch/delta_b.json", modifiedMs: 2000, sizeBytes: 8192 }
+    ];
+    var seenMap = {};
+    seenMap[Core.buildWatchedFileSig(metaList[0])] = T0;
+    seenMap["/watch/delta_b.json::2000"] = T0;
+    assert.strictEqual(Core.filterUnseenWatchMeta(metaList, seenMap).length, 0, "Second scan with unchanged metadata must schedule 0 file reads");
+
+    var updatedList = [
+      metaList[0],
+      { name: "delta_b.json", path: "/watch/delta_b.json", modifiedMs: 2500, sizeBytes: 8300 }
+    ];
+    var unseenAfterEdit = Core.filterUnseenWatchMeta(updatedList, seenMap);
+    assert.strictEqual(unseenAfterEdit.length, 1, "Modified timestamp/size must schedule exactly 1 file read");
+    assert.strictEqual(unseenAfterEdit[0].name, "delta_b.json");
+  });
+
+  await test("#47 CI workflow separates Pages upload from deploy, scopes Pages artifact by run_attempt, and sets overwrite:true on binary artifacts", function () {
+    var repoRoot = path.join(__dirname, "..");
+    var wf = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "deploy_web_and_apk.yml"), "utf8");
+    var prepIdx = wf.indexOf("  prepare-web:");
+    var depIdx  = wf.indexOf("  deploy-web:");
+    var apkIdx  = wf.indexOf("  build-apk:");
+    assert.ok(prepIdx > 0 && depIdx > prepIdx && apkIdx > depIdx, "prepare-web and deploy-web must be separate sequential jobs");
+
+    var prepBlock = wf.slice(prepIdx, depIdx);
+    var depBlock  = wf.slice(depIdx, apkIdx);
+    assert.ok(prepBlock.indexOf("actions/upload-pages-artifact@v5") >= 0, "prepare-web must upload Pages artifact via v5");
+    assert.strictEqual(prepBlock.indexOf("actions/deploy-pages"), -1, "prepare-web must not run deploy-pages in the same job");
+    assert.ok(prepBlock.indexOf("github-pages-${GITHUB_RUN_ATTEMPT}") >= 0, "Pages artifact name must include GITHUB_RUN_ATTEMPT");
+
+    assert.strictEqual(depBlock.indexOf("actions/upload-pages-artifact"), -1, "deploy-web must not re-upload Pages artifact");
+    assert.ok(depBlock.indexOf("needs: prepare-web") >= 0, "deploy-web must depend on prepare-web");
+    assert.ok(depBlock.indexOf("artifact_name: ${{ needs.prepare-web.outputs.pages_artifact }}") >= 0, "deploy-web must consume prepare-web pages_artifact output");
+    assert.ok(depBlock.indexOf("sleep 20") >= 0, "deploy-web must include delayed retry fallback for GitHub index lag");
+
+    var binUploads = (wf.match(/uses:\s*actions\/upload-artifact@v4/g) || []).length;
+    var overwrites = (wf.match(/overwrite:\s*true/g) || []).length;
+    assert.strictEqual(binUploads, 2, "Expected 2 upload-artifact@v4 steps (APK + EXE)");
+    assert.strictEqual(overwrites, 2, "Every upload-artifact@v4 step must set overwrite: true for safe job re-runs");
+  });
+
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
 })();

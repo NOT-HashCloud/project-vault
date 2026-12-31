@@ -90,16 +90,19 @@ jobs:
           print(f"[OK] Verified {len(tracked)} tracked files: 0 binaries/keystores, 0 personal leaks.")
           EOF
 
-  deploy-web:
-    name: Deploy PWA Website to GitHub Pages
+  prepare-web:
+    name: Prepare & Upload PWA Website Artifact (#47)
     needs: test-and-verify
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      pages_artifact: ${{ steps.meta.outputs.artifact_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set Attempt-Scoped Pages Artifact Name
+        id: meta
+        run: echo "artifact_name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Stamp Unified Version & SW Cache-Busters (#23, #27)
         run: |
@@ -136,13 +139,40 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Upload web folder
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: "./web"
 
+  deploy-web:
+    name: Deploy PWA Website to GitHub Pages (#47)
+    needs: prepare-web
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
+        id: first_try
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.prepare-web.outputs.pages_artifact }}
+
+      - name: Wait 20s if GitHub artifact index lagged
+        if: steps.first_try.outcome != 'success'
+        run: sleep 20
+
+      - name: Retry Deploy to GitHub Pages
+        id: second_try
+        if: steps.first_try.outcome != 'success'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.prepare-web.outputs.pages_artifact }}
+
+      - name: Export Deployed Page URL
         id: deployment
-        uses: actions/deploy-pages@v4
+        run: echo "page_url=${{ steps.first_try.outputs.page_url || steps.second_try.outputs.page_url }}" >> "$GITHUB_OUTPUT"
 
   build-apk:
     name: Build Signed ProjectVault.apk (GitHub Secrets)
@@ -450,6 +480,8 @@ jobs:
         with:
           name: ProjectVault-APK
           path: out_apk/*.apk
+          overwrite: true
+          if-no-files-found: error
 
   build-exe:
     name: Build Windows ProjectVault.exe (#28)
@@ -485,6 +517,8 @@ jobs:
         with:
           name: ProjectVault-EXE
           path: out_exe/*.exe
+          overwrite: true
+          if-no-files-found: error
 
   publish-release:
     name: Publish Unified GitHub Release (.exe + .apk)

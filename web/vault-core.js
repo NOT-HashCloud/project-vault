@@ -1001,6 +1001,35 @@
     return Boolean(LOCK_ALLOWED_ACTIONS[String(actionName || "")]);
   }
 
+  // FIX #45: Metadata-only Watch Folder signature & unseen filter (skips reading seen multi-MB JSONs)
+  function buildWatchedFileSig(meta) {
+    if (!meta || typeof meta !== "object") return "";
+    var p = String(meta.path || "");
+    if (!p) return "";
+    var m = Number(meta.modifiedMs) || 0;
+    var sz = Number(meta.sizeBytes);
+    return Number.isFinite(sz) && sz > 0 ? p + "::" + m + "::" + sz : p + "::" + m;
+  }
+
+  function isWatchedFileSeen(seenMap, meta) {
+    if (!seenMap || typeof seenMap !== "object" || !meta || !meta.path) return false;
+    var fullSig = buildWatchedFileSig(meta);
+    var legacySig = String(meta.path) + "::" + (Number(meta.modifiedMs) || 0);
+    return Boolean(seenMap[fullSig] || seenMap[legacySig]);
+  }
+
+  function filterUnseenWatchMeta(filesMeta, seenMap) {
+    if (!Array.isArray(filesMeta) || filesMeta.length === 0) return [];
+    var out = [];
+    for (var i = 0; i < filesMeta.length; i++) {
+      var f = filesMeta[i];
+      if (!f || !f.path) continue;
+      if (isWatchedFileSeen(seenMap, f)) continue;
+      out.push(f);
+    }
+    return out;
+  }
+
   // FIX #43 & #46: Portable WebCrypto PBKDF2-SHA256 & AES-256-GCM helpers (Browser + Node 20+)
   function getWebCrypto() {
     var c = (typeof window !== "undefined" && window.crypto) || (typeof globalThis !== "undefined" && globalThis.crypto) || null;
@@ -2885,6 +2914,9 @@
     hashNoteText: hashNoteText,
     validateOAuthStateNonce: validateOAuthStateNonce,
     isActionAllowedWhenLocked: isActionAllowedWhenLocked,
+    buildWatchedFileSig: buildWatchedFileSig,
+    isWatchedFileSeen: isWatchedFileSeen,
+    filterUnseenWatchMeta: filterUnseenWatchMeta,
     bytesToB64: bytesToB64,
     b64ToBytes: b64ToBytes,
     derivePbkdf2Bits: derivePbkdf2Bits,
