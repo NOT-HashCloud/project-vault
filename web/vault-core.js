@@ -578,7 +578,8 @@
     return Number.isFinite(n) ? n : null;
   }
 
-  // FIX #35: Prune tombstones older than 30 days and keep purged stubs completely wiped of private text
+  // FIX #35 & #48: Prune >30-day tombstones, keep genuine purged stubs wiped, and set purgedAt=0 on
+  // live/non-purged entities so #26 unknown-field preservation never copies a stale purgedAt onto a re-import.
   function sanitizeRawVault(raw, nowRef) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.projects || typeof raw.projects !== "object") {
       return raw;
@@ -591,11 +592,12 @@
     Object.keys(raw.projects).forEach(function (pid) {
       var p = raw.projects[pid];
       if (!p || typeof p !== "object" || Array.isArray(p)) return;
+      var pUpd = sanitizeTs(p.updatedAt, ref);
       var pDel = sanitizeTs(p.deletedAt, ref);
       if (pDel > 0 && pDel < cutoff) return;
       var pPurged = sanitizeTs(p.purgedAt, ref);
-      if (pPurged > 0) {
-        var pStubTs = Math.max(sanitizeTs(p.updatedAt, ref), pDel, pPurged);
+      if (pPurged > 0 && (pDel > 0 || pUpd <= pPurged)) {
+        var pStubTs = Math.max(pUpd, pDel, pPurged);
         if (pStubTs < cutoff) return;
         cleanProjects[pid] = {
           id: p.id || pid,
@@ -619,11 +621,12 @@
         Object.keys(p.sections).forEach(function (sid) {
           var s = p.sections[sid];
           if (!s || typeof s !== "object" || Array.isArray(s)) return;
+          var sUpd = sanitizeTs(s.updatedAt, ref);
           var sDel = sanitizeTs(s.deletedAt, ref);
           if (sDel > 0 && sDel < cutoff) return;
           var sPurged = sanitizeTs(s.purgedAt, ref);
-          if (sPurged > 0) {
-            var sStubTs = Math.max(sanitizeTs(s.updatedAt, ref), sDel, sPurged);
+          if (sPurged > 0 && (sDel > 0 || sUpd <= sPurged)) {
+            var sStubTs = Math.max(sUpd, sDel, sPurged);
             if (sStubTs < cutoff) return;
             cSections[sid] = {
               id: s.id || sid,
@@ -641,8 +644,9 @@
           sCopy.name = String(s.name || "General");
           sCopy.order = Number.isFinite(Number(s.order)) ? Number(s.order) : 10;
           sCopy.createdAt = sanitizeTs(s.createdAt, ref);
-          sCopy.updatedAt = sanitizeTs(s.updatedAt, ref);
+          sCopy.updatedAt = sUpd;
           sCopy.deletedAt = sDel;
+          sCopy.purgedAt = 0;
           cSections[sid] = sCopy;
         });
       }
@@ -652,11 +656,12 @@
         Object.keys(p.notes).forEach(function (nid) {
           var n = p.notes[nid];
           if (!n || typeof n !== "object" || Array.isArray(n)) return;
+          var nUpd = sanitizeTs(n.updatedAt, ref);
           var nDel = sanitizeTs(n.deletedAt, ref);
           if (nDel > 0 && nDel < cutoff) return;
           var nPurged = sanitizeTs(n.purgedAt, ref);
-          if (nPurged > 0) {
-            var nStubTs = Math.max(sanitizeTs(n.updatedAt, ref), nDel, nPurged);
+          if (nPurged > 0 && (nDel > 0 || nUpd <= nPurged)) {
+            var nStubTs = Math.max(nUpd, nDel, nPurged);
             if (nStubTs < cutoff) return;
             cNotes[nid] = {
               id: n.id || nid,
@@ -680,8 +685,9 @@
           nCopy.sectionManual = Boolean(n.sectionManual);
           nCopy.history = normalizeHistoryArray(n.history, ref);
           nCopy.createdAt = sanitizeTs(n.createdAt, ref);
-          nCopy.updatedAt = sanitizeTs(n.updatedAt, ref);
+          nCopy.updatedAt = nUpd;
           nCopy.deletedAt = nDel;
+          nCopy.purgedAt = 0;
           cNotes[nid] = nCopy;
         });
       }
@@ -691,11 +697,12 @@
         Object.keys(p.items).forEach(function (iid) {
           var it = p.items[iid];
           if (!it || typeof it !== "object" || Array.isArray(it)) return;
+          var iUpd = sanitizeTs(it.updatedAt, ref);
           var iDel = sanitizeTs(it.deletedAt, ref);
           if (iDel > 0 && iDel < cutoff) return;
           var iPurged = sanitizeTs(it.purgedAt, ref);
-          if (iPurged > 0) {
-            var iStubTs = Math.max(sanitizeTs(it.updatedAt, ref), iDel, iPurged);
+          if (iPurged > 0 && (iDel > 0 || iUpd <= iPurged)) {
+            var iStubTs = Math.max(iUpd, iDel, iPurged);
             if (iStubTs < cutoff) return;
             cItems[iid] = {
               id: it.id || iid,
@@ -727,8 +734,9 @@
           iCopy.dueDate = normalizeDueDate(it.dueDate);
           iCopy.order = normalizeOrderVal(it.order);
           iCopy.createdAt = sanitizeTs(it.createdAt, ref);
-          iCopy.updatedAt = sanitizeTs(it.updatedAt, ref);
+          iCopy.updatedAt = iUpd;
           iCopy.deletedAt = iDel;
+          iCopy.purgedAt = 0;
           cItems[iid] = iCopy;
         });
       }
@@ -738,8 +746,9 @@
       pCopy.subtitle = p.subtitle;
       pCopy.isStarter = Boolean(p.isStarter);
       pCopy.createdAt = sanitizeTs(p.createdAt, ref);
-      pCopy.updatedAt = sanitizeTs(p.updatedAt, ref);
+      pCopy.updatedAt = pUpd;
       pCopy.deletedAt = pDel;
+      pCopy.purgedAt = 0;
       pCopy.sections = cSections;
       pCopy.notes = cNotes;
       pCopy.items = cItems;
@@ -1886,10 +1895,10 @@
     return Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key));
   }
 
-  var STD_PROJ_KEYS = { id: 1, name: 1, subtitle: 1, isStarter: 1, sections: 1, notes: 1, items: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
-  var STD_SEC_KEYS = { id: 1, name: 1, order: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
-  var STD_NOTE_KEYS = { id: 1, title: 1, content: 1, sectionId: 1, sectionManual: 1, history: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
-  var STD_ITEM_KEYS = { id: 1, title: 1, bucket: 1, notes: 1, sectionId: 1, sectionManual: 1, priority: 1, pinned: 1, dueDate: 1, order: 1, createdAt: 1, updatedAt: 1, deletedAt: 1 };
+  var STD_PROJ_KEYS = { id: 1, name: 1, subtitle: 1, isStarter: 1, sections: 1, notes: 1, items: 1, createdAt: 1, updatedAt: 1, deletedAt: 1, purgedAt: 1 };
+  var STD_SEC_KEYS = { id: 1, name: 1, order: 1, createdAt: 1, updatedAt: 1, deletedAt: 1, purgedAt: 1 };
+  var STD_NOTE_KEYS = { id: 1, title: 1, content: 1, sectionId: 1, sectionManual: 1, history: 1, conflictOf: 1, createdAt: 1, updatedAt: 1, deletedAt: 1, purgedAt: 1 };
+  var STD_ITEM_KEYS = { id: 1, title: 1, bucket: 1, notes: 1, sectionId: 1, sectionManual: 1, priority: 1, pinned: 1, dueDate: 1, order: 1, createdAt: 1, updatedAt: 1, deletedAt: 1, purgedAt: 1 };
 
   function extraFieldsDiffer(rawIncEntity, curEntity, stdKeys) {
     if (!rawIncEntity || typeof rawIncEntity !== "object") return false;
@@ -2580,6 +2589,7 @@
       if (sel["proj::" + pid]) {
         var ipCopy = clonePreserveUnknown(ip);
         ipCopy.deletedAt = 0;
+        ipCopy.purgedAt = 0;
         ipCopy.updatedAt = winStampOver(cp, ip.updatedAt);
         filteredProjects[pid] = ipCopy;
         return;
@@ -2621,6 +2631,7 @@
           var sWin = winStampOver(cSec, Math.max(Number(sInc.updatedAt) || 0, Number(sInc.deletedAt) || 0));
           sInc.updatedAt = sWin;
           if (sInc.deletedAt) sInc.deletedAt = sWin;
+          else sInc.purgedAt = 0;
           pShell.sections[sid] = sInc;
           pickedAny = true;
         }
@@ -2630,12 +2641,13 @@
         if (sel["note::" + pid + "::" + nid]) {
           var nInc = clonePreserveUnknown(ip.notes[nid]);
           var cNote = cp.notes && cp.notes[nid];
-          if (cNote && !nInc.deletedAt && String(cNote.content || "") !== String(nInc.content || "")) {
+          if (cNote && !cNote.purgedAt && !nInc.deletedAt && String(cNote.content || "") !== String(nInc.content || "")) {
             pushNoteHistory(nInc, cNote.title, cNote.content, cNote.updatedAt);
           }
           var nWin = winStampOver(cNote, Math.max(Number(nInc.updatedAt) || 0, Number(nInc.deletedAt) || 0));
           nInc.updatedAt = nWin;
           if (nInc.deletedAt) nInc.deletedAt = nWin;
+          else nInc.purgedAt = 0;
           pShell.notes[nid] = nInc;
           if (nInc.sectionId && ip.sections && ip.sections[nInc.sectionId] && !pShell.sections[nInc.sectionId]) {
             var depSecN = cp.sections && cp.sections[nInc.sectionId];
@@ -2653,7 +2665,7 @@
           var rawIt = rawItemsMap[iid] || {};
           var iInc = clonePreserveUnknown(ip.items[iid]);
           var cIt = cp.items && cp.items[iid];
-          if (cIt) {
+          if (cIt && !cIt.purgedAt) {
             if (!hasOwn(rawIt, "priority")) iInc.priority = cIt.priority || "";
             if (!hasOwn(rawIt, "pinned")) iInc.pinned = Boolean(cIt.pinned);
             if (!hasOwn(rawIt, "dueDate")) iInc.dueDate = cIt.dueDate || "";
@@ -2662,6 +2674,7 @@
           var iWin = winStampOver(cIt, Math.max(Number(iInc.updatedAt) || 0, Number(iInc.deletedAt) || 0));
           iInc.updatedAt = iWin;
           if (iInc.deletedAt) iInc.deletedAt = iWin;
+          else iInc.purgedAt = 0;
           pShell.items[iid] = iInc;
           if (iInc.sectionId && ip.sections && ip.sections[iInc.sectionId] && !pShell.sections[iInc.sectionId]) {
             var depSecI = cp.sections && cp.sections[iInc.sectionId];

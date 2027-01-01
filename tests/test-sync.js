@@ -988,5 +988,112 @@ function encodeWordBase31(w) {
     assert.ok(wf.indexOf("BiometricPrompt.PromptInfo.Builder()") >= 0);
   });
 
+  await test("#48 Re-importing or syncing a live project/section/note/task over a purged Trash stub clears purgedAt automatically without purgedAt:0 in JSON", function () {
+    var v = Core.normalizeVault({
+      schema: 1,
+      updatedAt: T0,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Main App",
+          subtitle: "",
+          createdAt: T0 - 9000,
+          updatedAt: T0,
+          deletedAt: 0,
+          sections: {
+            sec_general: { id: "sec_general", name: "General", order: 10, createdAt: T0 - 9000, updatedAt: T0, deletedAt: 0 },
+            sec_purged:  { id: "sec_purged", name: "Old Tab", order: 20, createdAt: T0 - 8000, updatedAt: T0 - 500, deletedAt: T0 - 500 }
+          },
+          notes: {
+            n_keep:   { id: "n_keep", title: "Keep", content: "Stay", sectionId: "sec_general", createdAt: T0 - 8000, updatedAt: T0, deletedAt: 0 },
+            n_purged: { id: "n_purged", title: "Review", content: "Old review", sectionId: "sec_general", createdAt: T0 - 7000, updatedAt: T0 - 500, deletedAt: T0 - 500 }
+          },
+          items: {
+            t_purged: { id: "t_purged", title: "Fix #34", bucket: "todo", notes: "Old", sectionId: "sec_general", priority: "high", createdAt: T0 - 6000, updatedAt: T0 - 500, deletedAt: T0 - 500 }
+          }
+        },
+        p_purged: {
+          id: "p_purged",
+          name: "Archived App",
+          subtitle: "",
+          createdAt: T0 - 9000,
+          updatedAt: T0 - 500,
+          deletedAt: T0 - 500,
+          notes: {},
+          items: {}
+        }
+      }
+    }, T0);
+
+    var emptied = Core.emptyTrash(v, T0 + 1000);
+    assert.strictEqual(emptied, 4, "Expected project, section, note, and task to be permanently purged");
+    assert.ok(v.projects.p1.items.t_purged.purgedAt > 0);
+    assert.ok(v.projects.p1.notes.n_purged.purgedAt > 0);
+    assert.ok(v.projects.p1.sections.sec_purged.purgedAt > 0);
+    assert.ok(v.projects.p_purged.purgedAt > 0);
+
+    // Newer delta JSON that omits purgedAt completely
+    var newerDelta = {
+      schema: 1,
+      updatedAt: T0 + 3000,
+      projects: {
+        p1: {
+          id: "p1",
+          name: "Main App",
+          subtitle: "",
+          updatedAt: T0 + 3000,
+          sections: {
+            sec_purged: { id: "sec_purged", name: "Restored Tab", order: 20, createdAt: T0 - 8000, updatedAt: T0 + 3000, deletedAt: 0 }
+          },
+          notes: {
+            n_purged: { id: "n_purged", title: "Restored Review", content: "Fresh review body", sectionId: "sec_general", sectionManual: true, createdAt: T0 - 7000, updatedAt: T0 + 3000, deletedAt: 0 }
+          },
+          items: {
+            t_purged: { id: "t_purged", title: "#34 Fixed", bucket: "done", notes: "Verified", sectionId: "sec_general", sectionManual: true, priority: "high", createdAt: T0 - 6000, updatedAt: T0 + 3000, deletedAt: 0 }
+          }
+        },
+        p_purged: {
+          id: "p_purged",
+          name: "Restored App",
+          subtitle: "Back online",
+          createdAt: T0 - 9000,
+          updatedAt: T0 + 3000,
+          deletedAt: 0,
+          notes: {},
+          items: {}
+        }
+      }
+    };
+
+    // 1. Direct Selective Import without purgedAt:0 in JSON
+    var pv = Core.buildImportPreview(v, newerDelta, T0 + 3100);
+    assert.strictEqual(pv.ok, true);
+    assert.strictEqual(pv.entries.length, 4);
+    var sel = {};
+    pv.entries.forEach(function (e) { sel[e.key] = true; });
+    var imp = Core.applySelectiveImport(v, newerDelta, sel, { nowMs: T0 + 3200 }).merged;
+    var reloaded = Core.normalizeVault(JSON.parse(JSON.stringify(imp)), T0 + 3300);
+    assert.strictEqual(reloaded.projects.p1.items.t_purged.title, "#34 Fixed");
+    assert.strictEqual(reloaded.projects.p1.items.t_purged.bucket, "done");
+    assert.strictEqual(reloaded.projects.p1.items.t_purged.purgedAt, 0);
+    assert.strictEqual(reloaded.projects.p1.notes.n_purged.content, "Fresh review body");
+    assert.strictEqual(reloaded.projects.p1.notes.n_purged.purgedAt, 0);
+    assert.strictEqual(reloaded.projects.p1.sections.sec_purged.name, "Restored Tab");
+    assert.strictEqual(reloaded.projects.p1.sections.sec_purged.purgedAt, 0);
+    assert.strictEqual(reloaded.projects.p_purged.name, "Restored App");
+    assert.strictEqual(reloaded.projects.p_purged.purgedAt, 0);
+
+    // 2. Older backup recovery (includeOlder: true) over a purged stub without purgedAt in JSON
+    var olderBackup = JSON.parse(JSON.stringify(newerDelta));
+    olderBackup.updatedAt = T0 - 200;
+    olderBackup.projects.p1.items.t_purged.updatedAt = T0 - 200;
+    var pvOld = Core.buildImportPreview(v, olderBackup, T0 + 3500, { includeOlder: true });
+    assert.ok(pvOld.entries.some(function (e) { return e.key === "item::p1::t_purged" && e.status === "older"; }));
+    var recOld = Core.applySelectiveImport(v, olderBackup, { "item::p1::t_purged": true }, { nowMs: T0 + 3600 }).merged;
+    var syncedAfterRec = Core.mergeVaults(recOld, v, { nowMs: T0 + 3700 }).merged;
+    assert.strictEqual(syncedAfterRec.projects.p1.items.t_purged.title, "#34 Fixed");
+    assert.strictEqual(syncedAfterRec.projects.p1.items.t_purged.purgedAt, 0);
+  });
+
   console.log("=== ALL " + passed + " TEST SUITES PASSED (0 ERRORS) ===");
 })();
